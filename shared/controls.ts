@@ -19,7 +19,9 @@ export const GESTURES: Record<GestureId, { icon: IconId; name: string; key: stri
 
 export type ActionId =
   | 'open' | 'talk' | 'answer' | 'fix' | 'send' | 'undo' | 'back' | 'menu' | 'stop'
-  | 'retry' | 'expand' | 'close' | 'seen' | 'ask' | 'start' | 'goto' | 'inbox' | 'cancel' | 'list';
+  | 'retry' | 'expand' | 'close' | 'seen' | 'ask' | 'start' | 'goto' | 'inbox' | 'cancel' | 'list'
+  | 'page' | 'pick' | 'sentence' | 'resume' | 'source' | 'code' | 'select'
+  | 'outline' | 'section' | 'refresh' | 'options' | 'items' | 'steer' | 'reply' | 'read' | 'exit' | 'next' | 'discard';
 
 /** What one tap does, as an icon, plus a plain name for screen readers. */
 export const ACTIONS: Record<ActionId, { icon: IconId; name: string }> = {
@@ -41,6 +43,24 @@ export const ACTIONS: Record<ActionId, { icon: IconId; name: string }> = {
   goto: { icon: 'open', name: 'Go to line' },
   inbox: { icon: 'back', name: 'Inbox' },
   cancel: { icon: 'close', name: 'Cancel' },
+  page: { icon: 'swipe', name: 'Page' },
+  pick: { icon: 'pencil', name: 'Pick sentence' },
+  sentence: { icon: 'swipe', name: 'Sentence' },
+  resume: { icon: 'eye', name: 'Read' },
+  source: { icon: 'expand', name: 'Full text' },
+  code: { icon: 'expand', name: 'Open code' },
+  select: { icon: 'answer', name: 'Choose' },
+  outline: { icon: 'menu', name: 'Outline' },
+  section: { icon: 'swipe', name: 'Section' },
+  refresh: { icon: 'retry', name: 'Refresh' },
+  options: { icon: 'swipe', name: 'Options' },
+  items: { icon: 'swipe', name: 'Items' },
+  steer: { icon: 'mic', name: 'Steer now' },
+  reply: { icon: 'send', name: 'Send as reply' },
+  read: { icon: 'open', name: 'Read reply' },
+  exit: { icon: 'close', name: 'Exit' },
+  next: { icon: 'swipe', name: 'Next page' },
+  discard: { icon: 'trash', name: 'Discard' },
   list: { icon: 'back', name: 'List' },
 };
 
@@ -55,6 +75,21 @@ export const cue = (gesture: GestureId, action: ActionId): Cue => ({ gesture, ac
 /** Plain-language form of a cue, for screen readers: "Tap: Talk". */
 export function cueName(item: Cue): string {
   return `${GESTURES[item.gesture].name}: ${ACTIONS[item.action].name}`;
+}
+
+/** Full words for any surface; the same labeled pairs can be used in a recording overlay. */
+export function footerLabel(cues: readonly Cue[]): string {
+  return cues.map(cueName).join(' · ');
+}
+
+const SHORT_ACTION: Partial<Record<ActionId, string>> = {
+  pick: 'Pick', code: 'Code', source: 'Full text', select: 'Choose',
+  resume: 'Read', sentence: 'Sentence', reply: 'Send reply', read: 'Read reply',
+};
+
+export function compactCueName(item: Cue, icons: boolean): string {
+  const verb = SHORT_ACTION[item.action] ?? ACTIONS[item.action].name;
+  return icons ? verb : `${{ tap: 'Tap', swipe: 'Swipe', double: '2x tap', hold: 'Hold' }[item.gesture]}: ${verb}`;
 }
 
 /**

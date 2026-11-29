@@ -64,7 +64,7 @@ describe('composeReview (SPEC §8)', () => {
         '✗ 6. "Wrap refreshToken() in a mutex" → Use a request queue; a mutex deadlocks with the retry path.',
         '? 2. "Upgrade to Vite 7 now?" → Stay on 6 for now.',
         '● 5. "Add a 30s timeout" → Make it configurable.',
-        '✓ Agreed: 1, 3, 7. Go ahead with the rest of the plan.',
+        'Please address this feedback before proceeding.',
       ].join('\n'),
     );
     expect(result.counts).toEqual({ objections: 2, answers: 1, notes: 1, agreed: 3 });
@@ -74,7 +74,7 @@ describe('composeReview (SPEC §8)', () => {
     ]);
   });
 
-  it('uses the all-agreed line when there are no notes', () => {
+  it('does not claim the wearer read everything when there are no notes', () => {
     const deck = BUILTIN_FIXTURES.find((fixture) => fixture.thread.threadId === 'auth-refresh-fix')!
       .deck!;
     const result = composeReview(deck, {
@@ -85,13 +85,13 @@ describe('composeReview (SPEC §8)', () => {
       updatedAt: '2026-11-24T00:00:00.000Z',
     });
     expect(result.message.split('\n').at(-1)).toBe(
-      '✓ Reviewed on G2: all 7 points agreed. Go ahead with the rest of the plan.',
+      'No changes requested. Go ahead with the rest of the plan.',
     );
     expect(result.preview[0]).toBe('all 7 points agreed');
     expect(result.counts).toEqual({ objections: 0, answers: 0, notes: 0, agreed: 7 });
   });
 
-  it('closes non-plan reviews with "Continue." and lists agreed points', () => {
+  it('closes non-plan reviews with "Continue." without claiming agreement by point', () => {
     const deck: Deck = {
       ...exampleDeck,
       threadId: 'deps-upgrade',
@@ -106,7 +106,7 @@ describe('composeReview (SPEC §8)', () => {
       seen: ['p1'],
       updatedAt: '2026-11-24T00:00:00.000Z',
     });
-    expect(result.message.split('\n').at(-1)).toBe('✓ Agreed: 2. Continue.');
+    expect(result.message.split('\n').at(-1)).toBe('Continue.');
   });
 
   it('cuts quotes longer than 140 characters with an ellipsis', () => {
@@ -140,7 +140,7 @@ describe('composeReview (SPEC §8)', () => {
       ...exampleDraft,
       notes: [{ pointId: 'p99', verdict: 'object', text: 'Ghost note' }],
     });
-    expect(result.message).toContain('all 7 points agreed');
+    expect(result.message).toContain('No changes requested.');
     expect(result.message).not.toContain('Ghost note');
   });
 });

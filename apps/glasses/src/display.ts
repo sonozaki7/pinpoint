@@ -1,11 +1,17 @@
-import { readingPoints } from "./reading-flow";
+import { pendingNotice } from "./pending-review";
+import { gmailRecipientLines } from "./review-confirmation";
+import { SEND_TEXT, unconfirmedNotice } from "./send-errors";
+import { lineSelected, readingPoints, readerTimeMs, readerWords, READER_LAYOUT, sentencesForReading, unseenPages } from "./reading-flow";
+import { decisionsFor, earlierNotePages, elapsedLabel, newReplyId, olderNotes, unappliedMailChange } from "./thread-flow";
+import { paginateMarkdown } from "./reader-markdown";
+import { cue, footerLabel, type Cue } from "../../../shared/controls";
 import { readerPage } from "./reader";
 import {
   APP_TAG, type AgentStatus, type AppId, type InboxItem, type Point,
 } from "../../../shared/contract";
 import { APP_ICON, type IconId } from "../../../shared/icons";
 import {
-  countdownLeft, countNotes, focusedPoint, isCatchUp, needsYou, noteFor, REVIEW_ROWS,
+  canAgreeFromInbox, countdownLeft, countNotes, focusedPoint, isCatchUp, needsYou, noteFor, reviewSendUnconfirmed, REVIEW_ROWS,
   routineGroupFocused, routineGroupVisible, SAMPLE_PERSONAS, type AskNotice, type SamplePersona,
   type State, type TaskNotice,
 } from "./model";
@@ -47,6 +53,13 @@ export interface PageModel {
   message?: string;
   rows: PageRow[];
   pane?: string;
+  /** Styled lines with native brightness; the plain pane remains available to other renderers. */
+  compact?: boolean;
+  progressOnly?: boolean;
+  /** The longest email addresses use the full height below the one-line header. */
+  tightRecipient?: boolean;
+  body?: Array<PageRow & { selected?: boolean }>;
+  cues?: Cue[];
   footer: string;
   menu: MenuEntry[];
   /** The same screen as icons: row cues, header lead, counters, gesture pictograms. Words above stay as the fallback. */
@@ -259,7 +272,7 @@ export function reviewSlots(state: State): Slot[] {
       items.push({ kind: "point", point, focused: index === state.focus });
     });
   }
-  items.push({ kind: "send", count: state.notes.length, focused: state.focus === deck.points.length });
+  if (!reviewSendUnconfirmed(state)) items.push({ kind: "send", count: state.notes.length, focused: state.focus === deck.points.length });
   const rows = Math.min(REVIEW_ROWS, items.length);
   // In the collapsed list the focused group row sits after the needs-you rows,
   // so its visible position is not the point index. Window around the row.
@@ -275,11 +288,18 @@ export function reviewSlots(state: State): Slot[] {
  * `<title>  <summary>`, or `Mail  <title>  <summary>` when the inbox mixes
  * apps. The tag is only useful when more than one source is present.
  */
-export function inboxRow(item: InboxItem, showAppTag = false): string {
+export function inboxSummaryOf(item: InboxItem, now: number): string {
+  if (item.kind !== "working") return item.summary;
+  const agent = /^(Claude|Codex)\b/i.exec(item.summary)?.[0] ?? "Agent";
+  const elapsed = elapsedLabel(item.startedAt, now);
+  return `${agent} · working${elapsed ? " " + elapsed : ""}`;
+}
+
+export function inboxRow(item: InboxItem, showAppTag = false, now = Date.now()): string {
   const tag = showAppTag ? `${APP_TAG[item.app ?? "t3"]}  ` : "";
   const title = toAscii(item.title);
-  const summary = toAscii(item.summary);
-  return fitLine(`${tag}${title}  ${summary}`, LIST_ITEM_MAX_PX, LIST_WIDTH);
+  const summary = toAscii(inboxSummaryOf(item, now));
+  return item.kind === "working" ? rightLabel(title, summary, LIST_ITEM_MAX_PX) : fitLine(`${tag}${title}  ${summary}`, LIST_ITEM_MAX_PX, LIST_WIDTH);
 }
 
 /** True when the inbox holds work from more than one app. */
@@ -377,6 +397,10 @@ function catchUpPane(state: State): string {
     : quote;
 }
 
+function reviewUnconfirmedText(state: State): string {
+  return unconfirmedNotice(state.reviewApp);
+}
+
 function reviewPane(state: State, now: number): string {
   if (state.recordingStartedAt !== null) {
     const seconds = Math.max(0, Math.floor((now - state.recordingStartedAt) / 1000));
@@ -386,6 +410,7 @@ function reviewPane(state: State, now: number): string {
   }
   if (state.askLoading) return wrapAscii("Looking…");
   if (state.ask) return askLines(state.ask);
+  if (state.staleReview) return wrapAscii(state.staleReview);
   if (state.flash && state.flash.until > now) return wrapAscii(state.flash.text);
   if (isCatchUp(state)) return catchUpPane(state);
   // The applied draft sentence stays visible even after the focus moved on, so
@@ -444,7 +469,7 @@ function reviewFooter(state: State): string {
   }
   if (routineGroupFocused(state)) return `Tap: expand${DOT}Double-tap: back`;
   const point = state.deck.points[state.focus];
-  if (!point) return `Tap: send${DOT}Double-tap: back`;
+  if (!point) return state.staleReview ? `Tap: open${DOT}Double-tap: back` : reviewSendUnconfirmed(state) ? "Double-tap: back" : `Tap: send${DOT}Double-tap: back`;
   if (point.kind === "question") return `Tap: answer${DOT}Double-tap: back`;
   if (point.kind === "draft") return `Tap: fix${DOT}Double-tap: back`;
   return `Tap: talk${DOT}Double-tap: back`;
@@ -467,6 +492,13 @@ export const MENU = {
   readSlow: 16,
   readNormal: 17,
   readFast: 18,
+  readDecide: 19,
+  readSource: 20,
+  readAuto: 21,
+  readInbox: 22,
+  readOutline: 23,
+  savePending: 24,
+  discardPending: 25,
   readPoint: 200,
 } as const;
 
@@ -487,6 +519,12 @@ export const MENU_ICON: Record<number, IconId> = {
   [MENU.icons]: "eye",
   [MENU.read]: "eye",
   [MENU.readRestart]: "retry",
+  [MENU.readDecide]: "answer",
+  [MENU.savePending]: "checks",
+  [MENU.discardPending]: "trash",
+  [MENU.readSource]: "expand",
+  [MENU.readAuto]: "eye",
+  [MENU.readInbox]: "back",
 };
 
 const PERSONA_LABEL: Record<SamplePersona, string> = {
@@ -515,9 +553,9 @@ function inboxMenu(state: State): MenuEntry[] {
   const item = state.inbox[state.inboxFocus];
   if (item?.kind === "catch-up") {
     entries.push({ id: MENU.markSeen, label: "Mark seen" });
-  } else if (item && item.attention !== "question") {
-    // A question needs an answer, so "Agree & send" is only offered for the rest.
-    entries.push({ id: MENU.agree, label: "Agree & send" });
+  } else if (item && canAgreeFromInbox(item, state.legacyReview)) {
+    // Gmail must open a versioned draft; questions need an answer instead.
+    entries.push({ id: MENU.agree, label: state.legacyReview === undefined ? "Agree & send" : "Open review" });
   }
   entries.push({ id: MENU.newTask, label: "New task" });
   if (state.workspace === "sample") {
@@ -543,10 +581,14 @@ function reviewMenu(state: State): MenuEntry[] {
     ];
     return state.workspace === "sample" ? [...seen, { id: MENU.reset, label: "Reset sample" }] : seen;
   }
+  const writingBlocked = reviewSendUnconfirmed(state) || Boolean(state.staleReview) ||
+    (state.reviewApp === "gmail" && !gmailRecipientLines(state.deck?.recipient).length);
+  const entriesForReview = REVIEW_MENU.filter(item => !((writingBlocked && (item.id === 1 || item.id === 3)) ||
+    (item.id === 1 && state.legacyReview === false && state.reviewApp === "t3")));
   // Ask is the first thing on a review: a question saves scrolling the list.
   const entries = state.screen === "review" && state.deck
-    ? [{ id: MENU.ask, label: "Ask" }, { id: MENU.read, label: state.reading ? "Continue reading" : "Read output" }, ...REVIEW_MENU]
-    : REVIEW_MENU;
+    ? [{ id: MENU.ask, label: "Ask" }, { id: MENU.read, label: state.reading ? "Continue reading" : "Read output" }, ...entriesForReview]
+    : entriesForReview;
   return state.workspace === "sample"
     ? [...entries, { id: 5, label: "Reset sample" }]
     : entries;
@@ -561,19 +603,6 @@ export function reviewAppOf(state: State): AppId {
   if (state.reviewApp) return state.reviewApp;
   const item = state.inbox.find((entry) => entry.threadId === state.reviewThreadId);
   return item?.app ?? "t3";
-}
-
-/** Mail subject prefixes ("Re:", "Fwd:", "AW:" …) are never a person's name. */
-const MAIL_PREFIX = /^(?:(?:re|fwd?|aw|wg|sv|vs|antw|tr)\s*:\s*)+/i;
-
-/** "Draft reply to Priya: contract terms" -> "Priya"; "Priya: terms" -> "Priya"; "Re: lease renewal" -> null. */
-export function recipientFor(title: string): string | null {
-  const subject = title.replace(MAIL_PREFIX, "");
-  const afterTo = /\bto\s+([^:,·]+)/i.exec(subject)?.[1]?.trim();
-  const beforeColon = /^([A-Z][A-Za-z0-9'’-]*(?:\s+[A-Z][A-Za-z0-9'’-]*)?)\s*:/.exec(subject)?.[1]?.trim();
-  const name = afterTo ?? beforeColon;
-  if (!name || name.length > 20) return null;
-  return name;
 }
 
 function changeWords(count: number): string {
@@ -591,9 +620,9 @@ function sendRowLabel(state: State): string {
   const changes = state.notes.length;
   const ok = Math.max(0, total - changes);
   const app = reviewAppOf(state);
+  if (state.staleReview) return "Open new output";
   if (app === "gmail") {
-    const name = recipientFor(state.reviewTitle || state.deck?.title || "");
-    const base = name ? `Send to ${name}` : "Send";
+    const base = gmailRecipientLines(state.deck?.recipient).length ? "Send email" : SEND_TEXT.gmail;
     return changes > 0 ? `${base}${DOT}${changeWords(changes)}` : base;
   }
   if (app === "notion") {
@@ -672,8 +701,8 @@ function taskPage(task: TaskNotice | null, state: State, now: number): PageModel
       );
     case "error":
       return page(
-        wrapAscii(task.error ?? "Couldn't start it.", PANE_WIDTH, 3, PREVIEW_MAX_PX),
-        `Tap: try again${DOT}Double-tap: cancel`,
+        wrapParagraphs(`${task.error ?? "Couldn't start it."}\n${task.text}`, 3, PREVIEW_MAX_PX),
+        task.blocked ? "Double-tap: back" : `Tap: try again${DOT}Double-tap: cancel`,
       );
     default:
       return page("Nothing to start.", "Double-tap: back");
@@ -688,13 +717,211 @@ function previewLines(counts: { objections: number; answers: number; notes: numb
   return `${fitLine(summary, PREVIEW_MAX_PX, LIST_WIDTH)}\nDouble-tap to send`;
 }
 
+function threadPage(state: State, now: number): PageModel {
+  const flash = state.flash && state.flash.until > now ? state.flash.text : null;
+  const sample = state.demo || state.workspace === "sample";
+  const label = sample ? "Sample · " : "";
+  const title = fitTitle(label + (state.live?.snapshot.title ?? state.reviewTitle ?? "Thread"), "");
+  const base: PageModel = { kind: state.screen, title, rows: [], footer: "", menu: [], compact: true };
+  const body = (text: string, brightness = 4): PageModel["body"] =>
+    text ? text.split("\n").map(text => ({ text, brightness })) : [];
+  const notice = (text: string) => ({ text: asciiTruncate(text, 56, 536), brightness: 3 });
+  const complete = (page: Partial<PageModel>, cues: Cue[]): PageModel => ({
+    ...base, ...page, cues, footer: footerLabel(cues),
+    pane: page.body?.map(line => line.text).join("\n") ?? page.pane,
+  });
+
+  if (state.screen === "live" && state.live) {
+    const { snapshot, notice: outcome, error, reply } = state.live;
+    if (reply) {
+      const original = reply.sourceText?.trim() ? reply.sourceText : reply.points.map(point => point.quote).join("\n\n");
+      const pages = paginateMarkdown(original, READER_LAYOUT).pages.length;
+      return complete({ subtitle: outcome ?? "Run finished", body: body(`New reply · ${pages} ${pages === 1 ? "page" : "pages"}`) },
+        [cue("tap", "read"), cue("double", "inbox")]);
+    }
+    const elapsed = elapsedLabel(snapshot.startedAt, now);
+    const heading = !state.live.confirmed ? "Checking run..." : snapshot.state === "working" ? `Working${elapsed ? " · " + elapsed : ""}`
+      : snapshot.state === "failed" ? "Run failed" : snapshot.state === "needs-you" ? "Needs your input" : "Run finished";
+    const entries = snapshot.progress.slice(-3).map(text => asciiTruncate(text, 54, 520));
+    const waiting = newReplyId(state.live) ? "Preparing new reply..." : snapshot.state === "working"
+      ? "Waiting for progress..." : "No new reply yet";
+    const lines = body(entries.join("\n") || waiting) ?? [];
+    if (outcome) lines.unshift(notice(outcome));
+    if (error || flash) lines.push(notice(error ?? flash!));
+    else if (state.outboundNotice) lines.push(notice(state.outboundNotice));
+    if (state.outboundWords && lines.length < 6) lines.push(notice(state.outboundWords));
+    return complete({ subtitle: heading, body: lines }, [
+      ...(state.live.confirmed && snapshot.state === "working" && snapshot.runId && !error && !state.sending ? [cue("tap", "steer")] : []),
+      cue("double", "inbox"),
+    ]);
+  }
+  if (state.screen === "countdown" && (state.decisionSend || state.reviewApp === "gmail") && !state.message) {
+    const destination = state.reviewApp === "gmail" ? "Email" : state.reviewApp === "notion" ? "Notion" : "Changes";
+    const action = state.sending ? "Sending..." : `Sending in ${countdownLeft(state, now)}`;
+    if (state.reviewApp === "gmail") {
+      const address = gmailRecipientLines(state.deck?.recipient);
+      return complete({ progressOnly: true, tightRecipient: address.length === 8, subtitle: `${destination} · ${action}`,
+        body: body(address.join("\n")) }, state.sending ? [] : [cue("tap", "undo"), cue("double", "undo")]);
+    }
+    return complete({ subtitle: `${destination} · ${action}`, body: body(
+      state.reviewApp === "notion" ? "Send this review to Notion." :
+        `Send ${state.notes.length} ${state.notes.length === 1 ? "change" : "changes"} to the agent.`) },
+      state.sending ? [] : [cue("tap", "undo"), cue("double", "undo")]);
+  }
+  if (state.message) {
+    const msg = state.message;
+    const event = msg.input.intent === "approve" ? "Approve" : msg.input.intent === "steer" ? "Steer" : "Reply";
+    if (state.screen === "countdown") {
+      const status = state.sending ? `${event} · Sending...` : `${event} · Sending in ${countdownLeft(state, now)}`;
+      return complete({ subtitle: status, body: body(msg.input.intent === "approve" ? "Go ahead with this version." : msg.pages[msg.pageIndex] ?? "") },
+        state.sending ? [] : [cue("tap", "undo"), cue("double", "undo")]);
+    }
+    if (msg.stage === "voice") {
+      const seconds = state.recordingStartedAt === null ? 0 : Math.floor((now - state.recordingStartedAt) / 1_000);
+      return complete({ subtitle: state.transcribing ? "Working..." : `${event} · Recording ${seconds}s`,
+        body: body(sample ? "Sample voice uses an example." : "Speak now. Stops on silence.") },
+        state.transcribing ? [cue("double", "cancel")] : [cue("tap", "stop"), cue("double", "cancel")]);
+    }
+    const more = msg.pageIndex < msg.pages.length - 1;
+    const pos = msg.pages.length > 1 ? ` · ${msg.pageIndex + 1}/${msg.pages.length}` : "";
+    return complete({ subtitle: fitLine(`${msg.error ?? (msg.stage === "undo" ? "Not sent" : "Your words")}${pos}`, 536, 56), body: body((msg.error === SEND_TEXT.update ? "Nothing sent.\n" : "") + (msg.pages[msg.pageIndex] ?? "")) }, [
+      ...(msg.stage === "error" ? [] : [cue("tap", (msg.stage === "read" || msg.stage === "finished") && more ? "next" : msg.stage === "finished" ? "reply" : "send")]),
+      ...(msg.pages.length > 1 ? [cue("swipe", "page")] : []), cue("double", msg.input.text ? "discard" : "back"),
+    ]);
+  }
+
+  if (state.screen === "older-notes") {
+    const chunks = earlierNotePages(state);
+    return complete({ subtitle: `Made on an older version${chunks.length > 1 ? ` · ${state.historyPage + 1}/${chunks.length}` : ""}`,
+      body: body(chunks[state.historyPage] ?? "") }, [...(chunks.length > 1 ? [cue("swipe", "page")] : []), cue("double", "back")]);
+  }
+
+  const view = state.reading;
+  if (!view) return base;
+  if (state.screen === "outline") {
+    const start = Math.max(0, Math.min(view.outlineFocus - 3, view.sections.length - 5));
+    const seconds = Math.ceil(readerTimeMs(view) / 1_000);
+    const minutes = Math.floor(seconds / 60);
+    const time = minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+    const summary = `${readerWords(view)} words · about ${time}`;
+    const shown = view.sections.slice(start, start + 5);
+    const total = view.sections.length;
+    return complete({
+      subtitle: `Outline · ${view.outlineUntil !== null ? "Starts shortly" : "Choose a section"}${total > 5 ? ` · ${view.outlineFocus + 1}/${total}` : ""}`,
+      body: [notice(summary), ...shown.map((section, i) => {
+        const selected = start + i === view.outlineFocus;
+        const label = `${section.pages} ${section.pages === 1 ? "page" : "pages"}${section.flagged ? " · CHECK" : ""}`;
+        return { text: rightLabel((selected ? "> " : "   ") + toAscii(section.title), label, 530), brightness: selected ? 4 : 2, selected };
+      })],
+    }, [cue("tap", "resume"), cue("swipe", "section"), cue("double", "inbox")]);
+  }
+  const page = readerPage(view.reader);
+  const menu: MenuEntry[] = [];
+  if (state.screen === "reader" || state.screen === "decision") {
+    if (state.screen === "reader") menu.push({ id: MENU.readDecide, label: "Decide now" });
+    if (state.screen === "reader") {
+      menu.push({ id: MENU.readAuto, label: "Resume auto-reading" });
+      if (view.sections.length) menu.push({ id: MENU.readOutline, label: "Outline" });
+    }
+    menu.push({ id: MENU.readSource, label: "Show original text" },
+      { id: MENU.readSlow, label: "Pace: 120 words/min" },
+      { id: MENU.readNormal, label: "Pace: 150 words/min" },
+      { id: MENU.readFast, label: "Pace: 180 words/min" },
+      { id: MENU.readInbox, label: "Back to inbox" });
+    // Optional compatibility path for structured question choices and individual source points.
+    const anchored = readingPoints(state).slice(0, 2).filter(index => state.deck?.points[index]?.kind === "question");
+    menu.push(...anchored.map(index => ({ id: MENU.readPoint + index, label: `Options: ${asciiTruncate(state.deck!.points[index]!.glance, 25)}` })));
+  }
+  if (state.screen === "source" || (state.screen === "sentence" && state.recordingStartedAt === null && !state.transcribing && !state.pendingEdit)) {
+    menu.push({ id: MENU.readDecide, label: "Decide now" }, { id: MENU.readInbox, label: "Back to inbox" });
+  }
+  if (pendingNotice(state.pendingReview) && !state.staleReview && menu.length) {
+    menu.unshift({ id: MENU.savePending, label: "Save pending notes" },
+      { id: MENU.discardPending, label: "Discard pending notes" });
+  }
+  if (state.screen === "decision") {
+    const actions = decisionsFor(state);
+    const hidden = unseenPages(state);
+    const mail = state.reviewApp === "gmail";
+    const address = mail ? gmailRecipientLines(state.deck?.recipient) : [];
+    const warnings = [
+      mail && !address.length ? SEND_TEXT.gmail : null,
+      (state.reviewApp === "t3" || state.notes.length) && !view.sourceVersion ? SEND_TEXT.update : null,
+      hidden ? `Not shown: ${hidden} ${hidden === 1 ? "page" : "pages"}` : null,
+      reviewSendUnconfirmed(state) ? reviewUnconfirmedText(state) : null,
+      state.staleReview, flash, state.outboundNotice, state.outboundWords,
+      state.draftCheckFailed ? "Can't check notes. Reopen the item." : null,
+      pendingNotice(state.pendingReview),
+      olderNotes(state) ? "Made on an older version" : null,
+      unappliedMailChange(state) ? "Email edit not applied. Check the note." : null,
+    ].filter((line, i, all): line is string => Boolean(line) && all.indexOf(line) === i);
+    const choices = actions.map((action, index) => ({ text: cursorRow(action.label, index === state.decisionFocus), brightness: index === state.decisionFocus ? 4 : 2, selected: index === state.decisionFocus }));
+    const fullAddress = address.length > 4 && actions[state.decisionFocus]?.id === "changes";
+    const context = address.length <= 4 || fullAddress ? address.map(text => ({ text, brightness: 4 })) : [];
+    const rows = !mail ? choices : fullAddress ? context :
+      choices.flatMap((choice, index) => actions[index]?.id === "changes" ? [choice, ...context] : [choice]);
+    return complete({ progressOnly: fullAddress, tightRecipient: fullAddress && address.length === 8,
+      subtitle: fullAddress ? (flash ?? choices[state.decisionFocus]?.text) : "Decide what happens next", menu, body: [
+      ...rows,
+      ...warnings.slice(0, Math.max(0, (mail ? (fullAddress ? 7 : 6) : 7) - rows.length)).map(notice),
+    ] }, [cue("tap", "select"), cue("swipe", "options"), cue("double", "resume"), cue("hold", "menu")]);
+  }
+
+  const picking = state.screen === "sentence";
+  const raw = !!view.projection;
+  const monitoring = picking && (state.recordingStartedAt !== null || state.transcribing || state.pendingEdit !== null);
+  const note = picking && view.selected ? noteFor(state, view.selected.pointId) :
+    state.notes.length && page
+      ? sentencesForReading(state).filter(sentence => page.lines.some(line => lineSelected(line, sentence)))
+        .map(sentence => noteFor(state, sentence.pointId)).find(Boolean)
+      : undefined;
+  const lines = (page?.lines ?? []).map(line => {
+    const selected = picking && lineSelected(line, view.selected);
+    const text = selected && line.parts
+      ? line.parts.map(part => lineSelected(part, view.selected) ? `>${part.text}<` : part.text).join(" ")
+      : `${picking ? selected ? "> " : "   " : ""}${line.text}`;
+    return { text, brightness: picking ? selected ? 4 : 1 : line.kind === "heading" ? 4 : 3, selected };
+  });
+  const marker = state.transcribing || state.pendingEdit ? "Working..."
+    : state.recordingStartedAt !== null ? "Recording · stop speaking to finish" : null;
+  const edited = note && state.editResult?.pointId === note.pointId ? state.editResult : undefined;
+  const unconfirmed = reviewSendUnconfirmed(state) ? reviewUnconfirmedText(state) : null;
+  if (marker || flash || note?.text || note?.option || unconfirmed) {
+    const spoken = note?.text ?? note?.option;
+    const shown = spoken ? `You said: ${spoken}` : "";
+    lines.push({ ...notice(marker ?? flash ?? (shown || unconfirmed || "")), selected: false });
+  }
+  // On applied Gmail edits show the actual replacement, not only “Draft updated.”
+  if (picking && note?.after !== undefined) lines.push({ ...notice(`Now: ${note.after || "line removed"}`), selected: false });
+  if (picking && note && pendingNotice(state.pendingReview)) lines.push({ ...notice(pendingNotice(state.pendingReview)!), selected: false });
+  let cues: Cue[];
+  if (picking) {
+    cues = (state.staleReview || edited?.error === SEND_TEXT.draft) ? [cue("tap", "refresh"), cue("double", "resume")] : monitorCues(state, monitoring);
+    if (menu.length) cues.push(cue("hold", "menu"));
+  } else if (raw) {
+    cues = [cue("tap", "pick"), cue("swipe", "page"), cue("double", "back"), cue("hold", "menu")];
+  } else {
+    cues = [cue("tap", page?.detail === "code" ? "code" : "pick"), cue("swipe", "page"),
+      cue("double", view.sections.length ? "outline" : page?.detail === "source" ? "source" : "inbox"), cue("hold", "menu")];
+  }
+  const section = raw ? (page?.code ? "Full code" : "Original text")
+    : page?.section ? asciiTruncate(page.section, 24, 270) : view.full ? "Original output" : "Quoted excerpts";
+  const progress = `Page ${view.reader.pageIndex + 1}/${view.reader.document.pages.length}`;
+  const immersive = state.screen === "reader" && view.reader.playing && view.controlsUntil !== null && now >= view.controlsUntil;
+  const mode = immersive ? "" : picking ? edited && !edited.error ? "Draft updated" : "Pick" : raw ? "" : view.reader.playing ? "Auto" : "Paused";
+  const qualifier = page?.section && !view.full && !raw ? "Excerpts · " : "";
+  return complete({ progressOnly: true, subtitle: edited?.error ?? `${qualifier}${section} · ${progress}${mode ? " · " + mode : ""}`, body: lines, menu }, immersive ? [] : cues);
+}
+
+function monitorCues(state: State, monitoring: boolean): Cue[] {
+  if (!monitoring) return [cue("tap", "talk"), cue("swipe", "sentence"), cue("double", "resume")];
+  if (state.pendingEdit) return [];
+  return state.transcribing ? [cue("double", "resume")] : [cue("tap", "stop"), cue("double", "resume")];
+}
+
 function textPageFor(state: State, now: number): PageModel {
-  if (state.screen === "reader" && state.reading) {
-    const view = state.reading;
-    const current = readerPage(view.reader);
-    const menu: MenuEntry[] = readingPoints(state).map(index => ({id: MENU.readPoint + index, label: `Review: ${asciiTruncate(state.deck!.points[index]?.glance ?? "Passage", 30)}`}));
-    menu.push({id:MENU.readRestart,label:"Read from start"},{id:MENU.readSlow,label:"Pace: slow 120 wpm"},{id:MENU.readNormal,label:"Pace: normal 150 wpm"},{id:MENU.readFast,label:"Pace: fast 180 wpm"});
-    return {kind:"reader",title:asciiTruncate(state.reviewTitle,34),subtitle:`${view.full ? "Original output" : "Quoted excerpts"}${DOT}${view.reader.pageIndex+1}/${view.reader.document.pages.length}${DOT}${view.reader.playing ? "Auto" : "Paused"}`,rows:[],pane:(current?.displayText ?? "No output").split("\n").map(line=>toAscii(line)).join("\n"),footer:asciiTruncate(view.reader.atEnd ? "End. Swipe: back · Hold: review" : `Tap: ${view.reader.playing ? "pause" : "play"} · Swipe: page · Hold: review`,56),menu};
+  if (["outline", "reader", "source", "sentence", "decision", "live", "message", "older-notes"].includes(state.screen) || (state.screen === "countdown" && (state.message || state.decisionSend || state.reviewApp === "gmail"))) {
+    return threadPage(state, now);
   }
 
   if (state.screen === "inbox") {
@@ -705,7 +932,7 @@ function textPageFor(state: State, now: number): PageModel {
         ? asciiTruncate(state.desk?.name || "Desk", 24, HEADER_MAX_PX)
         : "Pinpoint";
     // Catch-up rows are news, not work: only real work counts as "needs you".
-    const count = state.inbox.filter((item) => item.kind !== "catch-up").length;
+    const count = state.inbox.filter((item) => item.kind !== "catch-up" && item.kind !== "working").length;
     const title = state.loading || (count === 0 && !state.status)
       ? name
       : inboxTitle(name, state.status, count);
@@ -733,11 +960,20 @@ function textPageFor(state: State, now: number): PageModel {
           : listed === 0 ? emptyFooter : `Tap: open${DOT}Hold: menu`,
       menu: inboxMenu(state),
     };
+    if (state.legacyReview === false && !state.loading) {
+      const cues = [
+        ...(state.offline || listed === 0 ? [cue("tap", "retry")] : [cue("tap", "open"), cue("swipe", "items")]),
+        cue("double", "exit"),
+        cue("hold", "menu"),
+      ];
+      base.cues = cues;
+      if (!flash) base.footer = footerLabel(cues);
+    }
     if (state.offline) {
       return {
         ...base,
         message: state.offlineMessage ?? "Server unreachable · tap to retry",
-        footer: "Tap: retry",
+        footer: base.cues ? footerLabel(base.cues) : "Tap: retry",
       };
     }
     if (state.loading) {
@@ -754,12 +990,23 @@ function textPageFor(state: State, now: number): PageModel {
     const tagged = mixedApps(state.inbox);
     return {
       ...base,
-      list: state.inbox.map((item) => inboxRow(item, tagged)),
+      list: state.inbox.map((item) => inboxRow(item, tagged, now)),
       listFocus: state.inboxFocus,
     };
   }
 
   if (state.screen === "task") return taskPage(state.task, state, now);
+
+  if (state.screen === "review" && state.reviewApp === "gmail" && state.deck &&
+      state.focus === state.deck.points.length && gmailRecipientLines(state.deck.recipient).length > 2 && !state.sending && !reviewSendUnconfirmed(state)) {
+    const address = gmailRecipientLines(state.deck.recipient);
+    const title = address.length ? "Send email" : SEND_TEXT.gmail;
+    const words = reviewPane(state, now);
+    const lines = [...address, ...(words && address.length <= 4 ? words.split("\n").slice(0, 7 - address.length) : [])];
+    return { kind: "review", compact: true, progressOnly: true, tightRecipient: address.length === 8, title, subtitle: title,
+      rows: [], pane: lines.join("\n"), body: lines.map(text => ({ text, brightness: 4 })),
+      footer: address.length ? "Tap: send · Double-tap: back" : "Double-tap: back", menu: reviewMenu(state) };
+  }
 
   if (state.screen === "review") {
     const slots = reviewSlots(state);
@@ -784,7 +1031,10 @@ function textPageFor(state: State, now: number): PageModel {
           brightness: pointBrightness(slot.point, state, slot.focused),
         };
       }),
-      pane: reviewPane(state, now),
+      pane: reviewSendUnconfirmed(state) ? wrapParagraphs(reviewUnconfirmedText(state) + "\n" + reviewPane(state, now)) :
+        state.reviewApp === "gmail" && state.deck && state.focus === state.deck.points.length
+          ? [...gmailRecipientLines(state.deck.recipient), reviewPane(state, now)].join("\n")
+          : reviewPane(state, now),
       footer: reviewFooter(state),
       menu: reviewMenu(state),
     };
@@ -893,10 +1143,10 @@ export function leadFor(state: State): Lead {
 
 /** Footer words always; the cues are the same footer as gesture + verb pairs for roomier surfaces. */
 function footerOf(page: PageModel): Pick<PageVisual, "footerText" | "gestures"> {
-  return { footerText: page.footer, gestures: cuesFromFooter(page.footer) };
+  return { footerText: page.footer, gestures: page.cues ?? cuesFromFooter(page.footer) };
 }
 
-function inboxVisual(page: PageModel, state: State): PageVisual {
+function inboxVisual(page: PageModel, state: State, now: number): PageVisual {
   const total = state.inbox.length;
   const win = inboxWindow(total, state.inboxFocus);
   const rows: RowVisual[] = state.inbox.slice(win.start, win.end).map((item, offset) => {
@@ -904,7 +1154,7 @@ function inboxVisual(page: PageModel, state: State): PageVisual {
     const focused = index === state.inboxFocus;
     const info = inboxItemVisual(item);
     const brightness = focused ? 4 : info.tone === "hot" ? 3 : info.tone === "cool" ? 2 : 1;
-    const label = toAscii(item.summary);
+    const label = toAscii(inboxSummaryOf(item, now));
     return {
       lead: info.lead,
       text: rightLabel(`${focused ? "> " : "   "}${toAscii(item.title)}`, label, ICON_LIST_PX),
@@ -958,8 +1208,8 @@ function reviewVisual(page: PageModel, state: State): PageVisual {
   return { lead: leadFor(state), title: page.title, rows, ...footerOf(page) };
 }
 
-function visualFor(page: PageModel, state: State): PageVisual {
-  if (page.kind === "inbox") return inboxVisual(page, state);
+function visualFor(page: PageModel, state: State, now: number): PageVisual {
+  if (page.kind === "inbox") return inboxVisual(page, state, now);
   if (page.kind === "review") return reviewVisual(page, state);
   const base = { rows: [] as RowVisual[], title: page.title, subtitle: page.subtitle, ...footerOf(page) };
   if (page.kind === "task") return { ...base, lead: { app: "t3", tone: "hot" } };
@@ -971,5 +1221,5 @@ function visualFor(page: PageModel, state: State): PageVisual {
 /** The page the glasses draw, with its icon description beside the words. */
 export function pageFor(state: State, now: number): PageModel {
   const page = textPageFor(state, now);
-  return { ...page, visual: visualFor(page, state) };
+  return { ...page, visual: visualFor(page, state, now) };
 }

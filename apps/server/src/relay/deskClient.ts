@@ -1,6 +1,13 @@
+import { IDEMPOTENCY_HEADER, validRequestKey } from '../core/thread-message.js';
+import { matchApiPath, relayMayWrite, unconfirmedRelayResult } from './routes.js';
 import WebSocket from 'ws';
 import {
   RELAY_MAX_BYTES,
+  BASE_DESK_CAPABILITIES,
+  DESK_CAPABILITIES_PROBE,
+  REVIEW_WRITE_CAPABILITY,
+  TASK_WRITE_CAPABILITY,
+  type DeskCapability,
   newRequestId,
   type CloudToDesk,
   type RelayRequest,
@@ -25,6 +32,8 @@ export interface DeskClientOptions {
   maxBytes?: number;
   /** Injected only by tests; production uses the global WebSocket from ws. */
   WebSocketImpl?: typeof WebSocket;
+  /** Inject exact capabilities only for a fixture peer. */
+  fixtureCapabilities?: readonly DeskCapability[];
 }
 
 interface Waiter {
@@ -69,13 +78,17 @@ function validRelayRequest(value: unknown): value is RelayRequest {
   if (typeof request.query !== 'string' || request.query.length > 8_000) return false;
   if (request.contentType !== undefined && typeof request.contentType !== 'string') return false;
   if (request.contentType && request.contentType.length > 200) return false;
+  if (request.idempotencyKey !== undefined && !validRequestKey(request.idempotencyKey)) return false;
   if (request.device !== undefined && !/^[a-f0-9]{8,64}$/.test(String(request.device))) return false;
   if (typeof request.bodyBase64 !== 'string') return false;
   if (request.bodyBase64.length > Math.ceil((RELAY_MAX_BYTES * 4) / 3) + 8) return false;
   return true;
 }
 
-const ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'OPTIONS']);
+function isRelayRoute(request: RelayRequest): boolean {
+  const route = matchApiPath(request.path);
+  return route?.target === 'relay' && route.methods.includes(request.method);
+}
 
 /**
  * The outbound half of desk pairing. Connects to Pinpoint Cloud, announces the
@@ -171,20 +184,7 @@ export class DeskClient {
     }
     this.ws = ws;
 
-    ws.on('open', () => {
-      if (this.stopped || this.ws !== ws) return;
-      this.connected = true;
-      this.attempts = 0;
-      this.send({ type: 'hello', name: this.options.name });
-      this.log('[desk] connected');
-      if (this.options.pairOnStart && !this.pairOnStartDone) {
-        this.pairOnStartDone = true;
-        // onPairCode prints it; the cloud answers on this same socket.
-        void this.requestPairCode().catch((error: Error) =>
-          this.log(`[desk] pairing code failed: ${error.message}`),
-        );
-      }
-    });
+    ws.on('open', () => { void this.greet(ws); });
 
     ws.on('message', (raw, isBinary) => {
       if (this.stopped || this.ws !== ws) return;
@@ -227,6 +227,39 @@ export class DeskClient {
         // Close follows anyway.
       }
     });
+  }
+
+  private async greet(ws: WebSocket): Promise<void> {
+    let capabilities: readonly DeskCapability[] = BASE_DESK_CAPABILITIES;
+    if (this.options.fixtureCapabilities) {
+      capabilities = this.options.fixtureCapabilities;
+    } else {
+      try {
+        const signal = AbortSignal.timeout(1_000);
+        const aborted = new Promise<never>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+        const ready = await Promise.race([aborted, this.options.answer(new Request(
+          `http://desk.invalid${DESK_CAPABILITIES_PROBE}`, {signal},
+        )).then(async (response) => response.ok
+          ? await response.json() as { reviewWrite?: unknown; taskWrite?: unknown } : null)]);
+        const announced: DeskCapability[] = [...BASE_DESK_CAPABILITIES];
+        if (ready?.reviewWrite === REVIEW_WRITE_CAPABILITY) announced.push(REVIEW_WRITE_CAPABILITY);
+        if (ready?.taskWrite === TASK_WRITE_CAPABILITY) announced.push(TASK_WRITE_CAPABILITY);
+        capabilities = announced;
+      } catch { /* No affirmative proof: do not advertise review writes. */ }
+    }
+    if (this.stopped || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+    this.connected = true;
+    this.attempts = 0;
+    this.send({ type: 'hello', name: this.options.name, capabilities });
+    this.log('[desk] connected');
+    if (this.options.pairOnStart && !this.pairOnStartDone) {
+      this.pairOnStartDone = true;
+      void this.requestPairCode().catch((error: Error) =>
+        this.log(`[desk] pairing code failed: ${error.message}`),
+      );
+    }
   }
 
   private scheduleReconnect(): void {
@@ -285,18 +318,22 @@ export class DeskClient {
   }
 
   private async answerRequest(request: RelayRequest): Promise<void> {
-    if (!validRelayRequest(request) || !ALLOWED_METHODS.has(request.method)) {
+    if (!validRelayRequest(request) || !isRelayRoute(request)) {
       this.sendResponse(request?.id ?? newRequestId(), 400, {
         error: 'Invalid relayed request',
         code: 'bad_request',
       });
       return;
     }
+    const template = matchApiPath(request.path)!.template;
+    const uncertain = () => unconfirmedRelayResult(request.path, template);
+    const mayWrite = relayMayWrite(request.method, template);
     const started = Date.now();
     let status = 500;
     try {
       const headers = new Headers();
       if (request.contentType) headers.set('Content-Type', request.contentType);
+      if (request.idempotencyKey) headers.set(IDEMPOTENCY_HEADER, request.idempotencyKey);
       if (request.device) headers.set('X-Pinpoint-Device', `relay-${request.device}`);
       const body =
         request.method === 'GET' || request.method === 'HEAD' || request.bodyBase64.length === 0
@@ -313,13 +350,22 @@ export class DeskClient {
       const buffer = Buffer.from(await response.arrayBuffer());
       if (buffer.length > this.maxBytes) {
         this.log(
-          `[desk] ${request.method} ${request.path} ${status} ${Date.now() - started}ms too-large=${buffer.length}`,
+          `[desk] ${request.method} ${matchApiPath(request.path)?.template} ${status} ${Date.now() - started}ms too-large=${buffer.length}`,
         );
-        this.sendResponse(request.id, 502, {
+        this.sendResponse(request.id, 502, mayWrite ? uncertain() : {
           error: 'The desk response is larger than 2 MB.',
           code: 'too_large',
         });
         return;
+      }
+      // A generic crash is not an acknowledgement that a write failed before committing.
+      if (mayWrite && status >= 500) {
+        let code: unknown;
+        try { code = JSON.parse(buffer.toString('utf8'))?.code; } catch { /* No structured acknowledgement. */ }
+        if (typeof code !== 'string' || code === 'internal' || code === 'desk_error') {
+          this.sendResponse(request.id, 502, uncertain());
+          return;
+        }
       }
       const responseContentType = response.headers.get('content-type') ?? 'application/json';
       const relayed: RelayResponse = {
@@ -329,12 +375,12 @@ export class DeskClient {
         bodyBase64: buffer.toString('base64'),
       };
       this.send({ type: 'response', response: relayed });
-      this.log(`[desk] ${request.method} ${request.path} ${status} ${Date.now() - started}ms`);
-    } catch (error) {
+      this.log(`[desk] ${request.method} ${matchApiPath(request.path)?.template} ${status} ${Date.now() - started}ms`);
+    } catch {
       this.log(
-        `[desk] ${request.method} ${request.path} failed after ${Date.now() - started}ms: ${(error as Error).message}`,
+        `[desk] ${request.method} ${matchApiPath(request.path)?.template} failed after ${Date.now() - started}ms`,
       );
-      this.sendResponse(request.id, 500, {
+      this.sendResponse(request.id, mayWrite ? 502 : 500, mayWrite ? uncertain() : {
         error: 'Pinpoint desk could not answer.',
         code: 'desk_error',
       });

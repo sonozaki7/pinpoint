@@ -63,6 +63,7 @@ export const attentionSourceSchema = z.object({
 export const noteSchema = z.object({
   pointId: z.string().min(1),
   verdict: z.enum(['object', 'note', 'answer']),
+  quote: z.string().optional(),
   text: z.string().max(4000).optional(),
   option: z.string().max(200).optional(),
   audioMs: z.number().finite().nonnegative().optional(),
@@ -71,11 +72,15 @@ export const noteSchema = z.object({
    * sentence was deleted; the send path uses that to drop it from the draft.
    */
   after: z.string().max(2000).optional(),
+  editProof: z.string().optional(),
 });
 
 export const reviewDraftSchema = z.object({
   threadId: z.string().min(1),
+  revision: z.string().optional(),
   sourceMessageId: z.string(),
+  sourceVersion: z.string().optional(),
+  deckBinding: z.string().optional(),
   notes: z.array(noteSchema),
   seen: z.array(z.string()),
   updatedAt: z.string().min(1),
@@ -100,6 +105,7 @@ export const pointSchema = z.object({
 export const deckSchema = z.object({
   threadId: z.string().min(1),
   sourceMessageId: z.string().min(1),
+  sourceVersion: z.string().optional(),
   title: z.string().min(1),
   attention: attentionSchema,
   headline: z.string(),
@@ -116,13 +122,17 @@ export const fixtureSchema = z.object({
 
 export const draftInputSchema = z.object({
   sourceMessageId: z.string().optional(),
-  notes: z.array(noteSchema).optional(),
+  sourceVersion: z.string().optional(),
+  notes: z.array(noteSchema.omit({ editProof: true })).optional(),
   seen: z.array(z.string()).optional(),
 });
 
 export const editInputSchema = z.object({
   pointId: z.string().min(1),
   text: z.string().min(1).max(2000),
+  quote: z.string().optional(),
+  sourceMessageId: z.string().optional(),
+  sourceVersion: z.string().optional(),
 });
 
 export const rawPointSchema = z.object({
@@ -167,7 +177,9 @@ export function asInbox(value: unknown): InboxItem | null {
       app: appSchema.optional(),
       needsYou: z.number().optional(),
       changed: z.number().optional(),
-      kind: z.enum(['review', 'catch-up']).optional(),
+      kind: z.enum(['review', 'catch-up', 'working']).optional(),
+      runId: z.string().optional(),
+      startedAt: z.string().optional(),
     })
     .safeParse(value);
   return parsed.success ? (parsed.data as InboxItem) : null;
@@ -182,3 +194,18 @@ export const askInputSchema = z.object({
 });
 
 export type NoteInput = Note;
+
+const threadText = z.string().min(1).max(4_000).refine((text) => text.trim().length > 0);
+const expectedId = z.string().min(1).max(512);
+
+const expectedIds = {
+  expectedMessageId: expectedId.optional(),
+  expectedRunId: expectedId.optional(),
+  expectedSourceVersion: z.string().max(128).optional(),
+};
+
+export const threadMessageSchema = z.discriminatedUnion('intent', [
+  z.object({ intent: z.literal('reply'), text: threadText, ...expectedIds }),
+  z.object({ intent: z.literal('steer'), text: threadText, ...expectedIds, expectedRunId: expectedId }),
+  z.object({ intent: z.literal('approve'), text: z.string().max(4_000).optional(), ...expectedIds }),
+]);

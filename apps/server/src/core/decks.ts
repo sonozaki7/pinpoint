@@ -9,6 +9,8 @@ import type {
 } from '../../../../shared/contract.js';
 import { draftPoints } from './draft.js';
 import { errorMessage } from './errors.js';
+import { redactPublic, redactSourceText } from './redact.js';
+import { sourceVersion } from './source-version.js';
 import { decoratePoints } from './flags.js';
 import { asDeck } from './schemas.js';
 import { isHighRiskText, makeGlance, safeFileName } from './text.js';
@@ -227,6 +229,7 @@ function makeDeck(
   return {
     threadId: thread.threadId,
     sourceMessageId: source.sourceMessageId,
+    sourceVersion: sourceVersion(source.sourceMessageId, source.text),
     title: thread.title,
     attention: thread.attention,
     headline: makeGlance(headline, 44) || defaultHeadline(thread, points.length),
@@ -282,16 +285,20 @@ const MAX_PUBLIC_SOURCE_BYTES = 1024 * 1024;
  * slow split is deliberately omitted rather than attached to the wrong review.
  */
 export function publicDeck(deck: Deck, source?: Pick<AttentionSource, 'sourceMessageId' | 'text'>): Deck {
-  const { sourceText: _untrustedSource, ...withoutSource } = deck;
-  const matchingSource = source
-    && source.sourceMessageId === deck.sourceMessageId
-    && source.text.length > 0
-    && deck.points.every((point) => source.text.includes(point.quote))
-    && Buffer.byteLength(JSON.stringify(source.text), 'utf8') <= MAX_PUBLIC_SOURCE_BYTES;
+  const { sourceText: _untrustedSource, sourceVersion: builtVersion, ...withoutSource } = deck;
+  const text = source ? redactSourceText(source.text) : undefined;
+  const version = source && text ? sourceVersion(source.sourceMessageId, text) : undefined;
+  const points = deck.points.map(({ anchor: _anchor, quote, ...point }) => ({
+    ...redactPublic(point), quote: redactSourceText(quote),
+  }));
+  const matchingSource = source?.sourceMessageId === deck.sourceMessageId &&
+    text && version && (!builtVersion || builtVersion === version) &&
+    points.every((point) => text.includes(point.quote)) &&
+    Buffer.byteLength(JSON.stringify(text), 'utf8') <= MAX_PUBLIC_SOURCE_BYTES;
   return {
-    ...withoutSource,
-    points: deck.points.map(({ anchor: _anchor, ...point }) => point),
-    ...(matchingSource ? { sourceText: source.text } : {}),
+    ...redactPublic(withoutSource),
+    points,
+    ...(matchingSource ? { sourceText: text, sourceVersion: version } : {}),
   };
 }
 
@@ -311,6 +318,7 @@ export function deckFromPrecomputed(
   return {
     threadId: thread.threadId,
     sourceMessageId: source.sourceMessageId,
+    sourceVersion: sourceVersion(source.sourceMessageId, source.text),
     title: thread.title,
     attention: thread.attention,
     headline: makeGlance(precomputed.headline, 44) || defaultHeadline(thread, points.length),

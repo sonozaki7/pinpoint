@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Note, ReviewDraft } from '../../../../shared/contract.js';
-import { errorMessage } from './errors.js';
+import { errorMessage, HttpError } from './errors.js';
 import { asReviewDraft, noteSchema } from './schemas.js';
 import { safeFileName } from './text.js';
 
@@ -23,7 +23,8 @@ export class ReviewStore {
   constructor(dataDir: string) {
     this.dir = path.join(dataDir, 'reviews');
     try {
-      fs.mkdirSync(this.dir, { recursive: true });
+      fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      fs.chmodSync(this.dir, 0o700);
     } catch (error) {
       console.warn(`[reviews] data folder unavailable: ${errorMessage(error)}`);
     }
@@ -49,17 +50,21 @@ export class ReviewStore {
 
   async put(draft: ReviewDraft): Promise<ReviewDraft> {
     const clean = normalizeDraft(draft);
-    this.cache.set(clean.threadId, clean);
+    const target = this.file(clean.threadId);
+    const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
     try {
-      fs.mkdirSync(this.dir, { recursive: true });
-      const target = this.file(clean.threadId);
-      const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
-      await fs.promises.writeFile(tmp, JSON.stringify(clean, null, 2), 'utf8');
+      fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+      await fs.promises.writeFile(tmp, JSON.stringify(clean, null, 2), { encoding: 'utf8', mode: 0o600 });
       await fs.promises.rename(tmp, target);
     } catch (error) {
+      await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
       console.warn(`[reviews] could not save draft: ${errorMessage(error)}`);
+      throw new HttpError(503, 'Could not save your note. Try again.', 'save_failed');
     }
-    return clean;
+    // A successful autosave is a durable acknowledgement, not merely a cache
+    // update. Keep the last committed draft visible if persistence fails.
+    this.cache.set(clean.threadId, clean);
+    return cloneDraft(clean);
   }
 
   async clear(threadId: string): Promise<void> {
@@ -77,10 +82,11 @@ export class ReviewStore {
   }
 }
 
-export function emptyDraft(threadId: string, sourceMessageId = ''): ReviewDraft {
+export function emptyDraft(threadId: string, sourceMessageId = '', sourceVersion?: string): ReviewDraft {
   return {
     threadId,
     sourceMessageId,
+    sourceVersion,
     notes: [],
     seen: [],
     updatedAt: new Date().toISOString(),
@@ -93,6 +99,7 @@ export function mergeDraft(
   threadId: string,
   input: {
     sourceMessageId?: string;
+    sourceVersion?: string;
     notes?: Note[];
     seen?: string[];
   },
@@ -117,6 +124,8 @@ export function mergeDraft(
   return normalizeDraft({
     threadId,
     sourceMessageId: input.sourceMessageId ?? base.sourceMessageId,
+    sourceVersion: input.sourceVersion ?? base.sourceVersion,
+    ...(base.deckBinding ? { deckBinding: base.deckBinding } : {}),
     notes: [...byPoint.values()],
     seen: [...seen],
     updatedAt: new Date().toISOString(),
@@ -133,7 +142,10 @@ export function normalizeDraft(draft: ReviewDraft): ReviewDraft {
   for (const pointId of byPoint.keys()) if (!seen.includes(pointId)) seen.push(pointId);
   return {
     threadId: draft.threadId,
+    ...(draft.revision ? { revision: draft.revision } : {}),
     sourceMessageId: draft.sourceMessageId,
+    sourceVersion: draft.sourceVersion,
+    ...(draft.deckBinding ? { deckBinding: draft.deckBinding } : {}),
     notes: [...byPoint.values()],
     seen,
     updatedAt: draft.updatedAt || new Date().toISOString(),

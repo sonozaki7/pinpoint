@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   AgentStatus,
   AskResult,
@@ -10,6 +10,9 @@ import type {
   ReviewDraft,
   SendResult,
   TaskResult,
+  ThreadLive,
+  ThreadMessageInput,
+  ThreadMessageResult,
 } from '../../../../shared/contract.js';
 import { sortInbox } from '../../../../shared/inbox-order.js';
 import type { LlmConnector } from '../connectors/types.js';
@@ -21,12 +24,15 @@ import {
 } from '../core/activity.js';
 import { askOutput } from '../core/ask.js';
 import { composeReview } from '../core/composer.js';
+import { isFreeSentence, requirePlainSentence, requireSentence, validateSentenceDraft } from '../core/sentences.js';
+import { messageFailure, validRequestKey } from '../core/thread-message.js';
 import { deckFromPrecomputed, publicDeck } from '../core/decks.js';
 import { applyDraftEdits, receiptName } from '../core/draft.js';
 import { editSentence } from '../core/edit.js';
 import { HttpError } from '../core/errors.js';
 import { formatNeedsSummary, needsYouCount } from '../core/evidence.js';
 import { emptyDraft, mergeDraft } from '../core/reviews.js';
+import { displayedSource, sourceVersion } from '../core/source-version.js';
 import { RevisionTracker } from '../core/revisions.js';
 import { buildSampleTaskResult, normalizeTaskText, taskTitle } from '../core/task.js';
 import { clipText, makeGlance, oneLine, toAscii } from '../core/text.js';
@@ -45,8 +51,13 @@ import {
   type SampleWorkspaceDefinition,
 } from './sample.js';
 
-export interface WorkspaceDraftInput {
+interface WorkspaceVersion {
+  revision?: string;
   sourceMessageId?: string;
+  sourceVersion?: string;
+}
+
+export interface WorkspaceDraftInput extends WorkspaceVersion {
   notes?: Note[];
   seen?: string[];
 }
@@ -72,9 +83,11 @@ export interface DeviceWorkspace {
   getDraft(threadId: string): ReviewDraft;
   putDraft(threadId: string, input: WorkspaceDraftInput): ReviewDraft;
   /** Apply one spoken note to one draft sentence (deterministic, no LLM). */
-  edit(threadId: string, pointId: string, text: string): Promise<EditResult>;
-  preview(threadId: string): PreviewResult;
-  send(threadId: string): Promise<SendResult>;
+  edit(threadId: string, pointId: string, text: string, span?: WorkspaceVersion & { quote?: string }): Promise<EditResult>;
+  threadLive(threadId: string): ThreadLive;
+  threadMessage(threadId: string, input: ThreadMessageInput, key?: string): Promise<ThreadMessageResult>;
+  preview(threadId: string, version?: WorkspaceVersion): PreviewResult;
+  send(threadId: string, version?: WorkspaceVersion, key?: string): Promise<SendResult>;
   phone(threadId: string, pointId: string): { ok: boolean; link?: string };
   /** Hand off a new task by voice; the sample only simulates it, and says so. */
   task(text: string): Promise<TaskResult>;
@@ -95,12 +108,6 @@ interface ActiveThread {
   thread: AttentionThread;
   source: AttentionSource;
   deck: Deck;
-}
-
-interface SentReview {
-  threadId: string;
-  message: string;
-  deliveredAt: string;
 }
 
 function summaryFor(thread: AttentionThread, deck: Deck): string {
@@ -130,6 +137,10 @@ function summaryFor(thread: AttentionThread, deck: Deck): string {
 }
 
 const MAX_SAMPLE_TASKS = 5;
+const MAX_FINISHED_TASKS = 12;
+const MAX_SEEN_IDS = 128;
+const MAX_REVIEW_NOTES = 32;
+const MAX_SAMPLE_CONTROL_REQUESTS = 128;
 const REVISION_NOTE_CHARS = 150;
 
 /**
@@ -152,9 +163,13 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
   /** Fixture threads that only a catch-up line points at; opening one is allowed, listing it is not. */
   private hidden = new Map<string, ActiveThread>();
   private drafts = new Map<string, ReviewDraft>();
-  private sentReviews: SentReview[] = [];
+  private readonly pendingReplies = new Map<string, ThreadLive>();
+  private readonly finishedTasks = new Set<string>();
   private timers = new Map<string, NodeJS.Timeout>();
   private sending = new Set<string>();
+  private readonly threadReplay = new Map<string, { digest: string; result: ThreadMessageResult }>();
+  private readonly reviewReplays = new Map<string, { digest: string; expires: number; result: Promise<SendResult> }>();
+  private readonly approvedVersions = new Set<string>();
   private seenCatchUp = new Set<string>();
   private pendingTasks = 0;
   private taskSeq = 0;
@@ -183,8 +198,11 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
     this.active.clear();
     this.hidden.clear();
     this.drafts.clear();
-    this.sentReviews = [];
+    this.pendingReplies.clear();
+    this.finishedTasks.clear();
     this.sending.clear();
+    this.threadReplay.clear();
+    this.approvedVersions.clear();
     this.seenCatchUp.clear();
     this.pendingTasks = 0;
     this.revisions.clear();
@@ -201,24 +219,42 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
   }
 
   private fromDefinition(definition: SampleThreadDefinition): ActiveThread {
+    const notion = definition.thread.app === 'notion';
+    const text = notion ? definition.source.text.trim() : definition.source.text;
+    const source = {
+      ...definition.source,
+      text,
+      // Preserve fixture IDs for the initial visit. Reset opens a new review
+      // session, so an earlier Approve cannot target it.
+      sourceMessageId: this.generation === 1 ? definition.source.sourceMessageId : `sample-${randomUUID()}`,
+      // Sample Notion text is one simulated block, never a real provider write.
+      ...(notion ? { blocks: [{ id: 'sample-block', text }] } : {}),
+      app: definition.thread.app ?? definition.source.app ?? 't3',
+    };
     return {
       kind: 'base',
       thread: { ...definition.thread },
-      source: definition.source,
-      deck: deckFromPrecomputed(definition.deck, definition.thread, definition.source),
+      source,
+      deck: deckFromPrecomputed(definition.deck, definition.thread, source),
     };
   }
 
   dispose(): void {
     this.disposed = true;
+    this.reviewReplays.clear();
     this.generation += 1;
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.active.clear();
     this.hidden.clear();
     this.drafts.clear();
-    this.sentReviews = [];
+    this.pendingReplies.clear();
+    this.finishedTasks.clear();
     this.sending.clear();
+    this.threadReplay.clear();
+    this.approvedVersions.clear();
+    this.revisions.clear();
+    this.seenCatchUp.clear();
   }
 
   /** Unseen "Since you looked" lines for this device. */
@@ -286,7 +322,8 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
 
   getDeck(threadId: string): Deck {
     const entry = this.require(threadId);
-    return publicDeck(entry.deck, entry.source);
+    const deck = publicDeck(entry.deck, entry.source);
+    return { ...deck, sourceVersion: this.versionOf(entry) };
   }
 
   sourceForThread(threadId: string): AttentionSource {
@@ -307,25 +344,123 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
     });
   }
 
+  threadLive(threadId: string): ThreadLive {
+    const pending = this.pendingReplies.get(threadId);
+    if (pending) return pending;
+    const entry = this.require(threadId);
+    if ((entry.thread.app ?? 't3') !== 't3' || threadId === CATCH_UP_ID) {
+      throw new HttpError(404, 'Not a sample agent thread.', 'not_allowed');
+    }
+    return {
+      threadId, title: entry.thread.title,
+      state: entry.source.kind === 'question' || entry.source.kind === 'plan' ? 'needs-you' :
+        entry.thread.attention === 'failed' ? 'failed' : 'idle',
+      latestMessageId: entry.source.sourceMessageId, updatedAt: entry.thread.updatedAt,
+      progress: ['Sample only. No T3 agent is connected.'],
+    };
+  }
+
+  async threadMessage(threadId: string, input: ThreadMessageInput, key?: string): Promise<ThreadMessageResult> {
+    const fail = (code: NonNullable<ThreadMessageResult['code']>, error: string): ThreadMessageResult =>
+      ({ ...messageFailure(threadId, code, error), delivered: 'sample' });
+    if (!validRequestKey(key)) return fail('failed', 'Request key required. Nothing sent.');
+    const digest = createHash('sha256').update(JSON.stringify([
+      threadId, input.intent, input.text, input.expectedMessageId, input.expectedSourceVersion, input.expectedRunId,
+    ])).digest('hex');
+    const previous = this.threadReplay.get(key);
+    if (previous) return previous.digest === digest ? previous.result :
+      fail('changed', 'Request key already used.');
+    if (this.threadReplay.size >= MAX_SAMPLE_CONTROL_REQUESTS) return fail('failed', 'Sample send limit. Reset the sample.');
+
+    const entry = this.active.get(threadId) ?? this.hidden.get(threadId);
+    let result: ThreadMessageResult;
+    if (!entry || (entry.thread.app ?? 't3') !== 't3') {
+      result = fail('not_allowed', 'Not a sample agent thread.');
+    } else if (input.intent === 'steer') {
+      result = fail('run_finished', 'No sample run is active.');
+    } else if (entry.source.kind === 'question') {
+      result = fail('not_allowed', 'Answer the sample question first.');
+    } else {
+      const version = this.versionOf(entry);
+      if (input.intent === 'approve' &&
+          (input.expectedMessageId !== entry.source.sourceMessageId || input.expectedSourceVersion !== version)) {
+        result = fail('changed', 'Output changed. Open it again.');
+      } else if (input.intent === 'approve' && this.approvedVersions.has(version)) {
+        result = fail('changed', 'Already approved. Nothing sent.');
+      } else {
+        if (input.intent === 'approve') this.approvedVersions.add(version);
+        result = { ok: true, threadId, delivered: 'sample', mode: 'started' };
+      }
+    }
+    this.threadReplay.set(key, { digest, result });
+    return result;
+  }
+
+  private versionOf(entry: ActiveThread): string {
+    const source = displayedSource(entry.source);
+    return sourceVersion(source.sourceMessageId, source.text);
+  }
+
+  private assertVersion(entry: ActiveThread, version: WorkspaceVersion = {}): void {
+    if ((version.sourceMessageId !== undefined && version.sourceMessageId !== entry.source.sourceMessageId) ||
+        (version.sourceVersion !== undefined && version.sourceVersion !== this.versionOf(entry))) {
+      throw new HttpError(409, 'Output changed. Open it again.', 'changed');
+    }
+  }
+
   getDraft(threadId: string): ReviewDraft {
     const entry = this.require(threadId);
-    return this.drafts.get(threadId) ?? emptyDraft(threadId, entry.deck.sourceMessageId);
+    return this.drafts.get(threadId) ?? emptyDraft(threadId, entry.source.sourceMessageId, this.versionOf(entry));
   }
 
   putDraft(threadId: string, input: WorkspaceDraftInput): ReviewDraft {
     const entry = this.require(threadId);
+    this.assertVersion(entry, input);
+    if (threadId === CATCH_UP_ID) return this.getDraft(threadId);
     const existing = this.drafts.get(threadId) ?? null;
+    if (input.notes?.some((note) => isFreeSentence(note.pointId)) &&
+        (!input.sourceMessageId || !input.sourceVersion)) {
+      throw new HttpError(409, 'Output changed. Open it again.', 'changed');
+    }
+    if ((input.notes?.length ?? 0) > MAX_REVIEW_NOTES ||
+        input.notes?.some((note) => note.pointId.length > 128 || (note.quote?.length ?? 0) > 4096)) {
+      throw new HttpError(400, 'Too many or too-long sample notes.', 'bad_request');
+    }
     const merged = mergeDraft(existing, threadId, {
       ...input,
-      sourceMessageId: input.sourceMessageId ?? existing?.sourceMessageId ?? entry.deck.sourceMessageId,
+      sourceMessageId: entry.source.sourceMessageId,
+      sourceVersion: this.versionOf(entry),
     });
-    this.drafts.set(threadId, merged);
-    return merged;
+    validateSentenceDraft(merged, entry.source, { requireVersion: true });
+    const saved = { ...merged, revision: randomUUID(),
+      seen: merged.seen.filter((id) => id.length <= 128).slice(-MAX_SEEN_IDS) };
+    this.drafts.set(threadId, saved);
+    return saved;
   }
 
-  async edit(threadId: string, pointId: string, text: string): Promise<EditResult> {
+  async edit(
+    threadId: string, pointId: string, text: string, span?: WorkspaceVersion & { quote?: string },
+  ): Promise<EditResult> {
     const entry = this.require(threadId);
-    const point = entry.deck.points.find((candidate) => candidate.id === pointId);
+    const draft = this.getDraft(threadId);
+    this.assertVersion(entry, span);
+    const generation = this.generation;
+    const saved = this.drafts.get(threadId);
+    const existing = draft.notes.find((note) => note.pointId === pointId);
+    let point = entry.deck.points.find((candidate) => candidate.id === pointId);
+    if (isFreeSentence(pointId)) {
+      const anchor = span?.quote !== undefined ? span : existing ? draft : span;
+      if (anchor?.sourceMessageId !== entry.source.sourceMessageId || anchor?.sourceVersion !== this.versionOf(entry)) {
+        throw new HttpError(409, 'Output changed. Open it again.', 'changed');
+      }
+      const shown = displayedSource(entry.source).text;
+      const selected = requireSentence(shown, { pointId, quote: span?.quote ?? existing?.quote });
+      if (entry.source.text.slice(selected.start, selected.end) !== selected.quote) {
+        throw new HttpError(409, 'This selection hides private text.', 'changed');
+      }
+      if (entry.thread.app === 'gmail') requirePlainSentence(entry.source.text, selected);
+      point = { id: pointId, index: entry.deck.points.length + 1, kind: 'draft', quote: selected.quote, glance: '' };
+    }
     if (!point) throw new HttpError(404, `Unknown point ${pointId}`, 'not_found');
     if (entry.thread.app !== 'gmail') {
       return {
@@ -336,8 +471,6 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
       };
     }
 
-    const draft = this.getDraft(threadId);
-    const existing = draft.notes.find((note) => note.pointId === pointId);
     const before =
       existing?.after !== undefined && existing.after.length > 0 ? existing.after : point.quote;
     const result = await editSentence({ before, note: text });
@@ -354,17 +487,18 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
       verdict: existing?.verdict ?? 'note',
       text: existing?.text ?? text,
       ...(existing?.option ? { option: existing.option } : {}),
+      ...(isFreeSentence(pointId) ? { quote: point.quote } : {}),
       after,
     });
-    this.drafts.set(
-      threadId,
-      mergeDraft(draft, threadId, {
-        notes,
-        sourceMessageId: entry.deck.sourceMessageId,
-      }),
-    );
+    if (generation !== this.generation || this.require(threadId) !== entry || this.drafts.get(threadId) !== saved) {
+      throw new HttpError(409, 'Output changed. Open it again.', 'changed');
+    }
+    const { revision } = this.putDraft(threadId, {
+      notes, sourceMessageId: entry.source.sourceMessageId, sourceVersion: this.versionOf(entry),
+    });
     return {
       ok: true,
+      revision,
       pointId,
       before,
       after: result.after,
@@ -372,39 +506,69 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
     };
   }
 
-  preview(threadId: string): PreviewResult {
+  preview(threadId: string, version?: WorkspaceVersion): PreviewResult {
     const entry = this.require(threadId);
-    return composeReview(entry.deck, this.getDraft(threadId));
+    this.assertVersion(entry, version);
+    const draft = this.getDraft(threadId);
+    if (version?.revision !== undefined && version.revision !== draft.revision) {
+      throw new HttpError(409, 'Output changed. Open it again.', 'changed');
+    }
+    validateSentenceDraft(draft, entry.source, { requireVersion: true });
+    return composeReview({ ...entry.deck, sourceText: entry.source.text }, draft);
   }
 
-  async send(threadId: string): Promise<SendResult> {
+  send(threadId: string, version?: WorkspaceVersion, key?: string): Promise<SendResult> {
+    if (!key) return this.sendOnce(threadId, version);
+    if (!validRequestKey(key)) throw new HttpError(400, 'Invalid request key.', 'bad_request');
+    const now = Date.now();
+    for (const [previous, entry] of this.reviewReplays) if (entry.expires <= now) this.reviewReplays.delete(previous);
+    const digest = createHash('sha256').update(JSON.stringify([threadId, version?.sourceMessageId,
+      version?.sourceVersion, version?.revision])).digest('hex');
+    const entry = this.reviewReplays.get(key);
+    if (entry) {
+      if (entry.digest !== digest) throw new HttpError(409, 'Request key already used.', 'changed');
+      return entry.result;
+    }
+    if (this.reviewReplays.size >= MAX_SAMPLE_CONTROL_REQUESTS) {
+      throw new HttpError(429, 'Too many recent sample reviews.', 'rate_limited');
+    }
+    // Reserve before dispatch so a second request can only replay the first.
+    const result = Promise.resolve().then(() => this.sendOnce(threadId, version));
+    this.reviewReplays.set(key, {digest, result, expires: now + 15 * 60_000});
+    return result;
+  }
+
+  private async sendOnce(threadId: string, version?: WorkspaceVersion): Promise<SendResult> {
     if (this.sending.has(threadId)) {
       throw new HttpError(409, 'A review is already being sent for this thread', 'conflict');
     }
     this.sending.add(threadId);
     try {
       const entry = this.require(threadId);
+      this.assertVersion(entry, version);
       if (threadId === CATCH_UP_ID) return this.markCatchUpSeen();
       const draft = this.getDraft(threadId);
-      const preview = composeReview(entry.deck, draft);
-
-      this.sentReviews.push({
-        threadId,
-        message: preview.message,
-        deliveredAt: new Date().toISOString(),
-      });
-
+      if (version?.revision !== undefined && version.revision !== draft.revision) {
+        throw new HttpError(409, 'Output changed. Open it again.', 'changed');
+      }
+      validateSentenceDraft(draft, entry.source, { requireVersion: true });
       const receipt = this.sampleReceipt(entry, draft);
+
       this.drafts.delete(threadId);
       this.active.delete(threadId);
       this.hidden.delete(threadId);
-      this.revisions.remember(entry.deck);
 
-      // A T3 thread gets one delayed agent answer: a revised plan when you
-      // objected to a plan step, a short reply otherwise. Notion pages and
-      // Gmail drafts are the finished work itself: sending is the last step.
+      // A real agent is never called. Every free-sentence note must appear
+      // in the simulated answer, even if it was made on a sample reply.
       const app = entry.thread.app ?? 't3';
-      if (entry.kind !== 'reply' && app === 't3') this.scheduleAnswer(threadId, entry, draft);
+      const free = draft.notes.some((note) => isFreeSentence(note.pointId));
+      if (app === 't3' && (entry.kind !== 'reply' || free)) {
+        this.revisions.remember(entry.deck);
+        this.scheduleAnswer(threadId, entry, draft);
+      } else {
+        this.finishedTasks.delete(threadId);
+        this.revisions.clear(threadId);
+      }
 
       return { ok: true, delivered: 'sample', ...(receipt ? { receipt } : {}) };
     } finally {
@@ -435,7 +599,7 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
   ): SendResult['receipt'] | undefined {
     const app = entry.thread.app;
     const byId = new Set(entry.deck.points.map((point) => point.id));
-    const notes = draft.notes.filter((note) => byId.has(note.pointId));
+    const notes = draft.notes.filter((note) => byId.has(note.pointId) || isFreeSentence(note.pointId));
     const link = entry.source.target?.link;
     if (app === 'gmail') {
       const edited = applyDraftEdits(entry.source.text, entry.deck, draft);
@@ -507,11 +671,18 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
 
   private scheduleAnswer(threadId: string, entry: ActiveThread, draft: ReviewDraft): void {
     const generation = this.generation;
+    const startedAt = new Date().toISOString();
+    this.pendingReplies.set(threadId, { threadId, title: entry.thread.title,
+      state: 'working', runId: `sample-${randomUUID()}`, startedAt,
+      updatedAt: startedAt, progress: ['Sample only. Preparing an answer.'] });
     const timer = setTimeout(() => {
       this.timers.delete(threadId);
+      this.pendingReplies.delete(threadId);
       if (this.disposed || generation !== this.generation) return;
 
-      const revised = this.revisedPlan(entry, draft);
+      const revised = draft.notes.some((note) => isFreeSentence(note.pointId))
+        ? undefined : this.revisedPlan(entry, draft);
+      this.revisions.clear(threadId);
       if (revised) {
         this.active.set(threadId, revised);
         return;
@@ -550,6 +721,17 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
       this.pendingTasks = Math.max(0, this.pendingTasks - 1);
       const result = buildSampleTaskResult(text, { id, title });
       this.active.set(id, { kind: 'task', ...result });
+      this.finishedTasks.add(id);
+      if (this.finishedTasks.size > MAX_FINISHED_TASKS) {
+        const retired = this.finishedTasks.keys().next().value!;
+        this.finishedTasks.delete(retired);
+        this.active.delete(retired);
+        this.drafts.delete(retired);
+        this.pendingReplies.delete(retired);
+        this.revisions.clear(retired);
+        clearTimeout(this.timers.get(retired));
+        this.timers.delete(retired);
+      }
     }, this.taskMs);
     this.timers.set(id, timer);
     return { ok: true, threadId: id, title, agent: 'Sample agent' };

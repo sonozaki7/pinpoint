@@ -6,7 +6,10 @@ import type { NotesConnector } from '../connectors/types.js';
 import type { Env } from './env.js';
 import type { DeckStore } from './decks.js';
 import { buildDeck, deckFromPrecomputed } from './decks.js';
-import { errorMessage } from './errors.js';
+import { HttpError, errorMessage } from './errors.js';
+import { redactPublic, redactSecrets, redactSourceText } from './redact.js';
+import { displayedSource, sourceVersion } from './source-version.js';
+import { ShownReviewDecks } from './review-binding.js';
 import { needsYouCount } from './evidence.js';
 import { sortInbox } from '../../../../shared/inbox-order.js';
 import { inboxSummary } from '../../../../shared/summary.js';
@@ -31,6 +34,7 @@ export interface InboxDeps {
   /** Optional Notion search: linked notes are evidence for a flag, never content. */
   notes?: NotesConnector;
   precomputed?: Map<string, Deck>;
+  checkT3Access?: (threadId: string, fresh?: boolean) => Promise<void>;
 }
 
 export type DeckLookup =
@@ -56,9 +60,11 @@ export class InboxService {
   private readonly reviews: ReviewStore;
   private readonly revisions: RevisionTracker;
   private readonly notes?: NotesConnector;
+  private readonly checkT3Access?: InboxDeps['checkT3Access'];
   private readonly notesCache = new Map<string, AttentionSource>();
   private readonly precomputed?: Map<string, Deck>;
   private readonly notified = new Set<string>();
+  private readonly notifiedDecks = new ShownReviewDecks();
   private readonly notifyFailures = new Map<string, number>();
   private readonly notifyTasks = new Set<Promise<void>>();
   private readonly notifiedFile: string;
@@ -82,6 +88,7 @@ export class InboxService {
     this.reviews = deps.reviews;
     this.revisions = deps.revisions ?? new RevisionTracker();
     this.notes = deps.notes;
+    this.checkT3Access = deps.checkT3Access;
     this.precomputed = deps.precomputed;
     this.notifiedFile = path.join(deps.env.dataDir, 'notified.json');
   }
@@ -131,15 +138,42 @@ export class InboxService {
     await this.notifiedSave;
   }
 
+  async assertAccessible(threadId: string, fresh = false): Promise<void> {
+    if (!this.checkT3Access) return;
+    // Only bypass T3 for an item identified by its actual configured external
+    // source. A disk deck or review is not proof of the item's owner.
+    let source = this.threadSource.get(threadId);
+    if (!source && (threadId.startsWith('gmail:') || threadId.startsWith('notion:'))) {
+      await this.refreshThreads().catch(() => []);
+      source = this.threadSource.get(threadId);
+    }
+    if (source && source.app !== 't3') return;
+    try { await this.checkT3Access(threadId, fresh); }
+    catch {
+      this.sourcesByThread.delete(threadId);
+      this.threads.delete(threadId);
+      this.threadSource.delete(threadId);
+      throw new HttpError(404, 'Thread is not allowed.', 'not_allowed');
+    }
+  }
+
   async lookupThread(threadId: string): Promise<AttentionThread | undefined> {
+    await this.assertAccessible(threadId);
     if (this.threads.has(threadId)) return this.threads.get(threadId);
     await this.refreshThreads().catch(() => []);
     return this.threads.get(threadId);
   }
 
-  async sourceForThread(threadId: string): Promise<AttentionSource> {
+  async sourceForThread(threadId: string, fresh = false): Promise<AttentionSource> {
     const thread = await this.lookupThread(threadId);
-    if (!thread) throw new Error(`Unknown thread ${threadId}`);
+    if (!thread) throw new Error('Unknown thread');
+    if (fresh) {
+      await this.assertAccessible(threadId, true);
+      const source = (await this.threadSource.get(threadId)!.getSource(threadId)).source;
+      await this.assertAccessible(threadId);
+      this.sourcesByThread.set(threadId, {source, at: Date.now()});
+      return source;
+    }
     return this.fetchSource(thread);
   }
 
@@ -188,8 +222,12 @@ export class InboxService {
   }
 
   private async fetchSource(thread: AttentionThread): Promise<AttentionSource> {
+    await this.assertAccessible(thread.threadId);
     const cached = this.sourcesByThread.get(thread.threadId);
-    if (cached && Date.now() - cached.at < SOURCE_TTL_MS) return cached.source;
+    if (cached && Date.now() - cached.at < SOURCE_TTL_MS) {
+      if (thread.app === 't3' && thread.attention === 'plan' && cached.source.kind === 'reply') thread.attention = 'report';
+      return cached.source;
+    }
     const loading = this.sourcePromises.get(thread.threadId);
     if (loading) return loading;
 
@@ -197,15 +235,17 @@ export class InboxService {
     if (!source) throw new Error(`No review source for ${thread.threadId}`);
     const promise = source
       .getSource(thread.threadId)
-      .then((detail) => {
+      .then(async (detail) => {
+        await this.assertAccessible(thread.threadId);
         const value = detail.source;
+        if (thread.app === 't3' && thread.attention === 'plan' && value.kind === 'reply') thread.attention = 'report';
         this.sourcesByThread.set(thread.threadId, { source: value, at: Date.now() });
         return value;
       })
       .catch((error: unknown) => {
-        if (cached) {
+        if (cached && (!this.checkT3Access || source.app !== 't3')) {
           console.warn(
-            `[inbox] source refresh failed for ${thread.title}, using cached source: ${errorMessage(error)}`,
+            `[inbox] source refresh failed for ${redactSecrets(thread.title)}, using cached source: ${errorMessage(error)}`,
           );
           return cached.source;
         }
@@ -219,7 +259,7 @@ export class InboxService {
   }
 
   private sameDeck(a: Deck, b: Deck): boolean {
-    if (a.sourceMessageId !== b.sourceMessageId || a.headline !== b.headline) return false;
+    if (a.sourceMessageId !== b.sourceMessageId || a.sourceVersion !== b.sourceVersion || a.headline !== b.headline) return false;
     if (a.attention !== b.attention || a.title !== b.title) return false;
     if (a.points.length !== b.points.length) return false;
     return a.points.every((point, index) => {
@@ -279,7 +319,7 @@ export class InboxService {
       if (!precomputed || !source) continue;
       const fresh = this.revisions.annotate(
         thread.threadId,
-        deckFromPrecomputed(precomputed, thread, source),
+        deckFromPrecomputed(precomputed, redactPublic(thread), displayedSource(source)),
       );
       const cached = this.decks.getForThread(thread.threadId);
       if (!cached || !this.sameDeck(cached, fresh)) this.decks.put(fresh);
@@ -287,10 +327,11 @@ export class InboxService {
   }
 
   private validDeck(thread: AttentionThread, source: AttentionSource): Deck | undefined {
+    const version = sourceVersion(source.sourceMessageId, redactSourceText(source.text));
     const byThread = this.decks.getForThread(thread.threadId);
-    if (byThread && byThread.sourceMessageId === source.sourceMessageId) return byThread;
+    if (byThread?.sourceVersion === version && byThread.sourceMessageId === source.sourceMessageId) return byThread;
     const bySource = this.decks.getForSource(source.sourceMessageId);
-    if (bySource) {
+    if (bySource?.threadId === thread.threadId && bySource.sourceVersion === version) {
       this.decks.adopt(bySource);
       return bySource;
     }
@@ -308,21 +349,22 @@ export class InboxService {
   }
 
   private ensureBuild(thread: AttentionThread, source: AttentionSource): Promise<Deck> {
-    const key = this.buildKey(thread.threadId, source.sourceMessageId);
+    const key = this.buildKey(thread.threadId, sourceVersion(source.sourceMessageId, redactSourceText(source.text)));
     const existing = this.builds.get(key);
     if (existing) return existing;
 
     const run = this.queue.then(async () => {
       const runStarted = Date.now();
-      const enriched = await this.enrichSource(thread, source);
+      await this.assertAccessible(thread.threadId);
+      const enriched = displayedSource(await this.enrichSource(thread, source));
       const precomputed = this.precomputed?.get(thread.threadId);
       const built = precomputed
-        ? deckFromPrecomputed(precomputed, thread, enriched)
-        : await buildDeck(this.splitter, thread, enriched);
+        ? deckFromPrecomputed(precomputed, redactPublic(thread), enriched)
+        : await buildDeck(this.splitter, redactPublic(thread), enriched);
       const deck = this.revisions.annotate(thread.threadId, built);
       this.decks.put(deck);
       console.info(
-        `[inbox] deck for ${thread.title}: ${deck.points.length} points via ${deck.splitter} in ${Date.now() - runStarted}ms`,
+        `[inbox] deck for ${redactSecrets(thread.title)}: ${deck.points.length} points via ${deck.splitter} in ${Date.now() - runStarted}ms`,
       );
       void this.maybeNotify(thread, source, deck);
       return deck;
@@ -357,7 +399,7 @@ export class InboxService {
       const precomputed = this.precomputed.get(thread.threadId)!;
       const fresh = this.revisions.annotate(
         thread.threadId,
-        deckFromPrecomputed(precomputed, thread, source),
+        deckFromPrecomputed(precomputed, redactPublic(thread), displayedSource(source)),
       );
       const cached = this.decks.getForThread(thread.threadId);
       if (!cached || !this.sameDeck(cached, fresh)) this.decks.put(fresh);
@@ -370,21 +412,27 @@ export class InboxService {
       return { status: 'ready', deck: cached };
     }
 
-    const key = this.buildKey(thread.threadId, source.sourceMessageId);
+    const key = this.buildKey(thread.threadId, sourceVersion(source.sourceMessageId, redactSourceText(source.text)));
     if (wait) {
       const deck = await (this.builds.get(key) ?? this.ensureBuild(thread, source));
+      await this.assertAccessible(threadId);
       return { status: 'ready', deck };
     }
 
     if (!this.builds.has(key)) {
       void this.ensureBuild(thread, source).catch((error: unknown) => {
-        console.warn(`[inbox] deck build failed for ${thread.title}: ${errorMessage(error)}`);
+        console.warn(`[inbox] deck build failed for ${redactSecrets(thread.title)}: ${errorMessage(error)}`);
       });
     }
     return { status: 'pending' };
   }
 
+  matchesNotifiedDeck(threadId: string, deck: Deck, source: AttentionSource, version?: string): boolean {
+    return this.notifiedDecks.matches(threadId, deck, source, version);
+  }
+
   private maybeNotify(thread: AttentionThread, source: AttentionSource, deck: Deck): Promise<void> {
+    if (thread.kind === 'working') return Promise.resolve();
     const id = source.sourceMessageId;
     if (this.notified.has(id)) return Promise.resolve();
     const failureKey = `${thread.threadId}:${id}`;
@@ -393,6 +441,7 @@ export class InboxService {
 
     const task = (async () => {
       try {
+        await this.assertAccessible(thread.threadId);
         // A thread that was already reviewed gets one calm "Agent replied" message
         // instead of a second notifying card. Only live polling calls this hook.
         if (
@@ -400,18 +449,19 @@ export class InboxService {
           this.telegram.mode === 'live' &&
           typeof this.telegram.onAgentReply === 'function'
         ) {
-          const handled = await this.telegram.onAgentReply(thread, source, { needsYou: true });
+          const handled = await this.telegram.onAgentReply(redactPublic(thread), displayedSource(source), { needsYou: true });
           if (handled) {
             this.markNotified(id, failureKey);
             return;
           }
         }
-        await this.telegram.onAttention(thread, source, deck);
+        await this.telegram.onAttention(redactPublic(thread), displayedSource(source), deck);
+        this.notifiedDecks.remember(thread.threadId, deck, source);
         this.markNotified(id, failureKey);
       } catch (error) {
         this.notifyFailures.set(failureKey, Date.now());
         console.warn(
-          `[inbox] telegram onAttention failed for ${thread.title}: ${errorMessage(error)}`,
+          `[inbox] telegram onAttention failed for ${redactSecrets(thread.title)}: ${errorMessage(error)}`,
         );
       }
     })();
@@ -454,12 +504,12 @@ export class InboxService {
   async listInbox(): Promise<{ items: InboxItem[]; updatedAt: string }> {
     const threads = await this.refreshThreads();
     const sourceEntries = await Promise.all(
-      threads.map(async (thread) => {
+      threads.filter((thread) => thread.kind !== 'working').map(async (thread) => {
         try {
           return [thread.threadId, await this.fetchSource(thread)] as const;
         } catch (error) {
           console.warn(
-            `[inbox] no source for ${thread.title}: ${errorMessage(error)}`,
+            `[inbox] no source for ${redactSecrets(thread.title)}: ${errorMessage(error)}`,
           );
           return [thread.threadId, undefined] as const;
         }
@@ -470,11 +520,23 @@ export class InboxService {
 
     const items = await Promise.all(
       threads.map(async (thread): Promise<InboxItem> => {
+        if (thread.kind === 'working') {
+          const started = thread.startedAt ? Date.parse(thread.startedAt) : NaN;
+          const mins = Math.max(0, Math.floor((Date.now() - started) / 60_000));
+          return {
+            threadId: thread.threadId, title: thread.title, project: thread.project,
+            attention: 'report', kind: 'working', app: 't3', updatedAt: thread.updatedAt,
+            runId: thread.runId, startedAt: thread.startedAt,
+            summary: mins > 0 ? `working ${mins} min` : 'working',
+            deckReady: Boolean(thread.hasOutput || this.decks.getForThread(thread.threadId)),
+            pointCount: 0, draftNotes: 0,
+          };
+        }
         const source = sources.get(thread.threadId);
         const deck = source ? this.validDeck(thread, source) : undefined;
         if (source && !deck) {
           void this.ensureBuild(thread, source).catch((error: unknown) => {
-            console.warn(`[inbox] deck build failed for ${thread.title}: ${errorMessage(error)}`);
+            console.warn(`[inbox] deck build failed for ${redactSecrets(thread.title)}: ${errorMessage(error)}`);
           });
         }
         if (source && deck) void this.maybeNotify(thread, source, deck);
@@ -497,6 +559,8 @@ export class InboxService {
       }),
     );
 
-    return { items: sortInbox(items), updatedAt: new Date().toISOString() };
+    const authorized = await Promise.all(items.map((item) =>
+      this.assertAccessible(item.threadId).then(() => true, () => false)));
+    return { items: sortInbox(items.filter((_, index) => authorized[index]).map(redactPublic)), updatedAt: new Date().toISOString() };
   }
 }

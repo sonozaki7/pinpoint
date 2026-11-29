@@ -23,7 +23,7 @@ services:
       PINPOINT_HOST: 0.0.0.0
       PINPOINT_PORT: "8787"
       PINPOINT_DATA_DIR: /data
-      PINPOINT_TRUST_PROXY: "1"
+      PINPOINT_NGINX_PROXY: docker
       WHISPER_MODEL: /models/ggml-base.en.bin
       WHISPER_THREADS: "4"
       NODE_ENV: production

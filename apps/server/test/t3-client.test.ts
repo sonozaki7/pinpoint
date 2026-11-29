@@ -147,6 +147,7 @@ describe('attentionFromSnapshot', () => {
         'thread-report-inline',
         'thread-unsettled-override',
         'thread-question-answered',
+        'thread-running',
       ].sort(),
     );
     expect(needsTranscript.map((thread) => thread.id).sort()).toEqual([
@@ -168,7 +169,7 @@ describe('attentionFromSnapshot', () => {
         NOW,
       ).rows,
     );
-    expect(rows.map((row) => row.attention)).toEqual([
+    expect(rows.filter((row) => row.kind !== 'working').map((row) => row.attention)).toEqual([
       'question',
       'plan',
       'failed',
@@ -178,7 +179,7 @@ describe('attentionFromSnapshot', () => {
       'report',
       'report',
     ]);
-    expect(rows.slice(3).map((row) => row.threadId)).toEqual([
+    expect(rows.slice(3).filter((row) => row.kind !== 'working').map((row) => row.threadId)).toEqual([
       'thread-question-answered',
       'thread-snoozed-past',
       'thread-unsettled-override',
@@ -232,7 +233,8 @@ describe('createT3Client.listAttention', () => {
 
     const rows = await client.listAttention();
     expect(asked.sort()).toEqual(['thread-report-transcript', 'thread-snoozed-past']);
-    expect(rows).toHaveLength(7);
+    expect(rows).toHaveLength(8);
+    expect(rows.at(-1)).toMatchObject({threadId: 'thread-running', kind: 'working'});
     expect(rows.filter((row) => row.attention === 'question')).toHaveLength(1);
     expect(rows.filter((row) => row.attention === 'plan')).toHaveLength(1);
     expect(rows.filter((row) => row.attention === 'failed')).toHaveLength(1);
@@ -343,6 +345,7 @@ describe('sourceFromProjection', () => {
       kind: 'question',
       question: {
         requestId: 'request-2',
+        version: expect.stringMatching(/^[a-f0-9]{64}$/),
         questions: [
           {
             id: 'Which port?',

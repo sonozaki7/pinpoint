@@ -1,14 +1,6 @@
 import handSvg from "./hand.svg?raw";
 import type { Gesture } from "../sim/gestures";
 
-const LABELS: Record<Gesture, string> = {
-  up: "Slide up · scroll",
-  down: "Slide down · scroll",
-  tap: "Press · tap",
-  double: "Press twice · double-tap, back",
-  hold: "Press and hold · menu",
-};
-
 const PRESS = [
   { transform: "translate(0px, 0px) scale(1)" },
   { transform: "translate(-8px, 5px) scale(0.975)", offset: 0.4 },
@@ -25,12 +17,10 @@ export class Hand {
   private readonly led: SVGElement;
   private readonly ledGlow: SVGElement;
   private readonly holdGlow: SVGElement;
-  private readonly caption: HTMLElement;
-  private captionTimer: ReturnType<typeof setTimeout> | undefined;
   private running: Animation[] = [];
   private pendingDouble: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(host: HTMLElement, caption: HTMLElement) {
+  constructor(host: HTMLElement) {
     host.innerHTML = handSvg;
     const find = <T extends Element>(id: string): T => {
       const node = host.querySelector<T>(`#${id}`);
@@ -41,7 +31,6 @@ export class Hand {
     this.led = find("hand-led");
     this.ledGlow = find("hand-led-glow");
     this.holdGlow = find("hand-hold-glow");
-    this.caption = caption;
     for (const node of [this.thumb, this.led, this.ledGlow, this.holdGlow]) {
       const style = (node as SVGElement).style;
       style.transformBox = "fill-box";
@@ -66,15 +55,8 @@ export class Hand {
     this.run(this.ledGlow, [{ opacity: 0.7, transform: "scale(1)" }, { opacity: 1, transform: `scale(${1 + 0.9 * strength})` }, { opacity: 0.7, transform: "scale(1)" }], 360);
   }
 
-  private say(gesture: Gesture): void {
-    this.caption.textContent = LABELS[gesture];
-    this.caption.classList.add("is-on");
-    clearTimeout(this.captionTimer);
-    this.captionTimer = setTimeout(() => this.caption.classList.remove("is-on"), 1_700);
-  }
-
   play(gesture: Gesture): void {
-    this.say(gesture);
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     switch (gesture) {
       case "up":
       case "down": {

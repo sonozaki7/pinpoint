@@ -9,14 +9,15 @@ export type PinpointMode = 'demo' | 'live' | 'cloud';
 
 export interface Env {
   mode: PinpointMode;
-  /** Cloud: bind address. Default 127.0.0.1 so nginx stays in front. */
+  /** Bind address. Loopback by default; the cloud container overrides it. */
   host: string;
   port: number;
-  /**
-   * Cloud: trust the first X-Forwarded-For hop (set behind nginx).
-   * Never trusted unless PINPOINT_TRUST_PROXY=1.
-   */
-  trustProxy: boolean;
+  /** Hex-encoded 32 random bytes; required for direct live HTTP access. */
+  httpToken: string;
+  /** Additional exact HTTP Host values (including port if used). */
+  allowedHosts: string[];
+  /** Optional trusted immediate proxy and its overwritten client-IP header. */
+  trustedProxyPeer: string;
   t3Url: string;
   t3Token: string;
   /**
@@ -25,8 +26,7 @@ export interface Env {
    */
   t3Projects: string[];
   /**
-   * Live-mode browser origins allowed to call the API (comma-separated).
-   * Demo mode always allows every origin; live mode never uses "*".
+   * Additional exact local API browser origins (comma-separated).
    */
   allowedOrigins: string[];
   splitterProvider: SplitterProviderName;
@@ -103,13 +103,12 @@ function str(source: NodeJS.ProcessEnv, key: string, fallback = ''): string {
   return value === '' ? fallback : value;
 }
 
-function provider(source: NodeJS.ProcessEnv, mode: 'demo' | 'live'): SplitterProviderName {
+function provider(source: NodeJS.ProcessEnv): SplitterProviderName {
   const raw = str(source, 'SPLITTER_PROVIDER').toLowerCase();
   if (raw === 'opencode' || raw === 'anthropic' || raw === 'fixture') {
     return raw;
   }
-  // Demo must run offline without opencode installed, so fixtures are the safe default there.
-  return mode === 'demo' ? 'fixture' : 'opencode';
+  return 'opencode';
 }
 
 function list(source: NodeJS.ProcessEnv, key: string): string[] {
@@ -124,9 +123,12 @@ export function readEnv(source: NodeJS.ProcessEnv = process.env): Env {
   const mode: PinpointMode =
     rawMode === 'live' ? 'live' : rawMode === 'cloud' ? 'cloud' : 'demo';
   const cloud = mode === 'cloud';
+  const live = mode === 'live';
+  const demo = mode === 'demo';
 
   const port = Number.parseInt(str(source, 'PINPOINT_PORT', '8787'), 10);
-  const dataDir = path.resolve(str(source, 'PINPOINT_DATA_DIR', path.join(SERVER_ROOT, '.data')));
+  const defaultDataDir = path.join(SERVER_ROOT, '.data', demo ? 'demo' : '');
+  const dataDir = path.resolve(str(source, 'PINPOINT_DATA_DIR', defaultDataDir));
 
   // Cloud deliberately never reads T3_*, TELEGRAM_* or splitter provider env:
   // the public server has no desk and never calls a model.
@@ -146,31 +148,33 @@ export function readEnv(source: NodeJS.ProcessEnv = process.env): Env {
     mode,
     host: str(source, 'PINPOINT_HOST', '127.0.0.1'),
     port: Number.isFinite(port) && port > 0 && port < 65536 ? port : 8787,
-    trustProxy: str(source, 'PINPOINT_TRUST_PROXY') === '1',
-    t3Url: cloud ? '' : str(source, 'T3_URL', 'http://127.0.0.1:3773').replace(/\/+$/, ''),
-    t3Token: cloud ? '' : str(source, 'T3_TOKEN'),
-    t3Projects: cloud ? [] : list(source, 'T3_PROJECTS'),
+    httpToken: live ? str(source, 'PINPOINT_HTTP_TOKEN') : '',
+    allowedHosts: list(source, 'PINPOINT_ALLOWED_HOSTS'),
+    trustedProxyPeer: cloud ? str(source, 'PINPOINT_TRUSTED_PROXY_PEER') : '',
+    t3Url: live ? str(source, 'T3_URL', 'http://127.0.0.1:3773').replace(/\/+$/, '') : '',
+    t3Token: live ? str(source, 'T3_TOKEN') : '',
+    t3Projects: live ? list(source, 'T3_PROJECTS') : [],
     allowedOrigins: cloud ? [] : list(source, 'PINPOINT_ALLOWED_ORIGINS'),
-    splitterProvider: cloud ? 'fixture' : provider(source, mode),
-    splitterModel: cloud ? 'fixture' : str(source, 'SPLITTER_MODEL', 'opencode-go/deepseek-v4.1-flash'),
+    splitterProvider: live ? provider(source) : 'fixture',
+    splitterModel: live ? str(source, 'SPLITTER_MODEL', 'opencode-go/deepseek-v4.1-flash') : 'fixture',
     // The cloud server deliberately reads only this one model key, so Ask can
     // phrase an answer when the daily budget allows it. No other desk secret
     // is loaded in cloud mode.
-    deepseekKey: str(source, 'DEEPSEEK_API_KEY'),
+    deepseekKey: demo ? '' : str(source, 'DEEPSEEK_API_KEY'),
     deepseekModel: str(source, 'DEEPSEEK_MODEL', 'deepseek-flash'),
     askDailyCap,
-    taskProvider: cloud ? '' : str(source, 'PINPOINT_TASK_PROVIDER'),
-    taskModel: cloud ? '' : str(source, 'PINPOINT_TASK_MODEL'),
+    taskProvider: live ? str(source, 'PINPOINT_TASK_PROVIDER') : '',
+    taskModel: live ? str(source, 'PINPOINT_TASK_MODEL') : '',
     sampleTaskMs,
-    anthropicKey: cloud ? '' : str(source, 'ANTHROPIC_API_KEY'),
+    anthropicKey: live ? str(source, 'ANTHROPIC_API_KEY') : '',
     anthropicModel: cloud ? '' : str(source, 'ANTHROPIC_MODEL', 'claude-sonnet-4-5'),
-    telegramToken: cloud ? '' : str(source, 'TELEGRAM_BOT_TOKEN'),
-    telegramChatId: cloud ? '' : str(source, 'TELEGRAM_CHAT_ID'),
-    notionToken: cloud ? '' : str(source, 'NOTION_TOKEN'),
-    notionReviewDb: cloud ? '' : str(source, 'NOTION_REVIEW_DB'),
+    telegramToken: live ? str(source, 'TELEGRAM_BOT_TOKEN') : '',
+    telegramChatId: live ? str(source, 'TELEGRAM_CHAT_ID') : '',
+    notionToken: live ? str(source, 'NOTION_TOKEN') : '',
+    notionReviewDb: live ? str(source, 'NOTION_REVIEW_DB') : '',
     notionStatusProp: cloud ? 'Status' : str(source, 'NOTION_STATUS_PROP', 'Status'),
-    notionNotesRoot: cloud ? '' : str(source, 'NOTION_NOTES_ROOT'),
-    gmailQuery: cloud ? '' : str(source, 'GMAIL_QUERY'),
+    notionNotesRoot: live ? str(source, 'NOTION_NOTES_ROOT') : '',
+    gmailQuery: live ? str(source, 'GMAIL_QUERY') : '',
     gmailDraftsQuery: cloud ? 'label:pinpoint' : str(source, 'GMAIL_DRAFTS_QUERY', 'label:pinpoint'),
     whisperModel: str(source, 'WHISPER_MODEL'),
     whisperThreads,
@@ -178,7 +182,7 @@ export function readEnv(source: NodeJS.ProcessEnv = process.env): Env {
     sampleReplyMs,
     serverRoot: SERVER_ROOT,
     repoRoot: REPO_ROOT,
-    deckFixture: cloud ? '' : str(source, 'PINPOINT_DECK_FIXTURE'),
+    deckFixture: mode !== 'live' ? '' : str(source, 'PINPOINT_DECK_FIXTURE'),
     dataDir,
     fixturesDir: path.join(REPO_ROOT, 'demo', 'fixtures'),
     serverVersion: SERVER_VERSION,
@@ -199,4 +203,19 @@ export function assertLivePrivacy(env: Env): void {
       'Set T3_PROJECTS to a comma-separated list of T3 project ids or exact project titles ' +
       '(for example T3_PROJECTS=pinpoint) so Pinpoint only reads the projects you allow.',
   );
+}
+
+
+export function isStrongHttpToken(value: string): boolean {
+  return /^[a-f0-9]{64}$/i.test(value) && new Set(value.toLowerCase()).size >= 12;
+}
+
+export function assertLocalHttp(env: Env): void {
+  if (env.mode === 'cloud') return;
+  if (env.httpToken && !isStrongHttpToken(env.httpToken)) {
+    throw new Error('PINPOINT_HTTP_TOKEN must be 32 random bytes encoded as 64 hex characters.');
+  }
+  if (env.mode === 'live' && env.host !== '127.0.0.1' && !isStrongHttpToken(env.httpToken)) {
+    throw new Error('A non-loopback live listener requires PINPOINT_HTTP_TOKEN.');
+  }
 }

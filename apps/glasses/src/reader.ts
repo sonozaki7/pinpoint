@@ -8,6 +8,11 @@ export interface ReaderLine extends ReaderRange {
   sourceText: string;
   /** Reading layout only: tabs become four spaces; a trailing hard newline is not drawn. */
   text: string;
+  kind?: "heading" | "bullet" | "text" | "table" | "code";
+  /** Sentence, heading, source row or code line containing this display line. */
+  anchor?: ReaderRange;
+  /** Two short pieces can share a stationary row without losing their individual anchors. */
+  parts?: ReaderLine[];
 }
 
 export interface ReaderPage extends ReaderRange {
@@ -18,6 +23,10 @@ export interface ReaderPage extends ReaderRange {
   /** Multi-line, stationary text. No ellipsis, summary or semantic rewriting is introduced. */
   displayText: string;
   wordCount: number;
+  section?: string;
+  sectionRange?: ReaderRange;
+  detail?: "code" | "source";
+  code?: boolean;
 }
 
 export interface ReaderDocument {
@@ -29,6 +38,12 @@ export interface ReaderLayoutOptions {
   maxPx?: number;
   maxLines?: number;
   maxChars?: number;
+  /** Some sources (Notion) use newlines as boundaries between distinct anchored blocks. */
+  preserveHardBreaks?: boolean;
+  /** Use the progress/header row for the heading instead of repeating it in the body. */
+  headingsInHeader?: boolean;
+  preferSentenceBreak?: boolean;
+  shareShortRows?: boolean;
   /** Uses the same G2 firmware metrics as the other text containers by default. */
   measure?: (text: string) => number;
 }
@@ -112,7 +127,7 @@ export function paginateReader(source: string, options: ReaderLayoutOptions = {}
     if (fit === cursor) throw new RangeError("One source grapheme cannot fit the reading layout; use a wider layout");
     let finish = fit;
     if (!explicitBreak && fit < units.length) {
-      if (sentence > cursor) finish = sentence;
+      if (options.preferSentenceBreak !== false && sentence > cursor) finish = sentence;
       else if (boundary > cursor) finish = boundary;
     }
     // Invisible trailing spaces belong to this line's exact source range rather
@@ -150,8 +165,7 @@ export function findReaderQuote(document: ReaderDocument, quote: string, fromOff
   return start < 0 ? null : { start, end: start + quote.length };
 }
 
-export function createReader(source: string, options: ReaderOptions = {}): ReaderState {
-  const document = paginateReader(source, options);
+export function createReader(source: string, options: ReaderOptions = {}, document = paginateReader(source, options)): ReaderState {
   const quote = options.quote ? findReaderQuote(document, options.quote, options.offset) : null;
   return { document, pageIndex: readerPageForOffset(document, quote?.start ?? options.offset ?? 0), playing: false, nextAt: null, wpm: pace(options.wpm ?? READER_DEFAULT_WPM), atEnd: document.pages.length === 0 };
 }

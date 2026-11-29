@@ -3,8 +3,8 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 /**
  * Wire protocol between Pinpoint Cloud and a desk (the owner's computer).
  *
- * The cloud only forwards opaque HTTP request/response bytes: it never parses
- * the inbox, decks, reviews or voice. See docs/desk-pairing.md.
+ * The cloud forwards bytes, checking review feature markers for older desks.
+ * See docs/desk-pairing.md.
  */
 
 /** A relayed request must be answered within this long (the glasses' deck timeout). */
@@ -42,6 +42,8 @@ export interface RelayRequest {
   /** Raw query string without the leading "?". */
   query: string;
   contentType?: string;
+  /** Stable across device retries; the relay frame itself keeps a unique id. */
+  idempotencyKey?: string;
   /** Opaque hash of the device id, so the desk can track "since you looked" per phone. */
   device?: string;
   bodyBase64: string;
@@ -61,9 +63,25 @@ export type CloudToDesk =
   | { type: 'unpaired'; id: string; removed: number }
   | { type: 'error'; id?: string; error: string };
 
+/** New requests are enabled only by capabilities on the currently open socket. */
+export const BASE_DESK_CAPABILITIES = ['sentence-review:v1', 'thread-message:v1', 'thread-live:v1', 'safe-gmail-send:v1'] as const;
+export const REVIEW_WRITE_CAPABILITY = 'bound-review-send:v1';
+export const TASK_WRITE_CAPABILITY = 'idempotent-task:v1';
+export const DESK_CAPABILITIES = [...BASE_DESK_CAPABILITIES, REVIEW_WRITE_CAPABILITY, TASK_WRITE_CAPABILITY] as const;
+export const DESK_CAPABILITIES_PROBE = '/internal/desk-capabilities';
+export type DeskCapability = typeof DESK_CAPABILITIES[number];
+
+export function readDeskCapabilities(value: unknown): ReadonlySet<DeskCapability> {
+  if (!Array.isArray(value) || value.length > 32 ||
+      !value.every((name) => typeof name === 'string' && /^[a-z0-9-]{1,40}:v[1-9][0-9]{0,3}$/.test(name))) {
+    return new Set();
+  }
+  return new Set(DESK_CAPABILITIES.filter((name) => value.includes(name)));
+}
+
 /** Desk → cloud. */
 export type DeskToCloud =
-  | { type: 'hello'; name: string }
+  | { type: 'hello'; name: string; capabilities?: unknown }
   | { type: 'request-pair-code'; id: string }
   | { type: 'response'; response: RelayResponse }
   | { type: 'unpair-all'; id: string };

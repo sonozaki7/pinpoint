@@ -1,98 +1,61 @@
 # Pinpoint privacy
 
-Source text for the privacy page on https://pinpoint.qolso.com. Written in plain language. Last updated: 27 November 2026 (hackathon release 1.1.0).
+Source text for the privacy page on https://pinpoint.qolso.com. Last updated: 30 November 2026 (version 1.2.0).
 
-Pinpoint is an app for Even G2 smart glasses. It helps you review work your AI agents have already done, and sends your corrections back to where the work lives.
+Pinpoint lets you read and respond to work from coding agents, Notion and Gmail on Even G2 glasses. You can try the sample without connecting an account, or connect the Pinpoint service on your own computer, called the desk.
 
-## The short version
+## What passes through Pinpoint Cloud
 
-- Pinpoint Cloud keeps **nothing on disk**. Your sample data and your pairing live in memory and are wiped when the server restarts.
-- When you connect your own computer, the cloud **passes your data through** and does not store or log it.
-- Your **voice** is turned into text and then thrown away. Pinpoint does not keep recordings.
-- Your **accounts and tokens** (T3 Code, Notion, Gmail, Telegram) stay on your own computer.
-- Pinpoint never sends an email, posts a comment or changes a page without your gesture. Sends from the glasses have a 5 second undo, and a Gmail send from Telegram asks for confirmation on your phone first.
-- There are no accounts, no ads and no analytics.
+Your desk opens an outgoing connection to the cloud. Once you pair the app, the cloud forwards requests and answers between the app and your desk. This can include **full agent output**, recent visible Live progress, document and draft text, Gmail recipient details, review notes, messages and recordings you make. Live does not show private reasoning or tool records, but visible agent text can still contain private information.
 
-## What Pinpoint is made of
+**The relay is not end-to-end encrypted.** The connections to the relay are encrypted, but the cloud service can see the content while it is passing through. The Pinpoint relay does not keep or log request or response bodies. Pinpoint Cloud's request logs contain the route, method, status, duration and a short hash of the device ID. They do not contain full visitor addresses, query strings, transcripts or tokens.
 
-| Part | Where it runs | What it can see |
-|---|---|---|
-| Glasses app | Inside the Even app on your phone | What is on screen, your taps, your voice while you record |
-| Pinpoint Cloud (`pinpoint-api.qolso.com`) | A server we run | Your device id, the sample workspace, and (when paired) the requests passing through |
-| Desk | Your own computer, running `npm run desk` | Your agents' output, your Notion pages and Gmail drafts that you choose to review |
+The desk masks some known credential values and common secret patterns before showing text. It cannot recognize every secret, short value or piece of personal information. Treat what the app displays or sends as potentially sensitive. If you do not want your work to pass through the relay, use the fictional sample instead or handle the work in the original service.
 
-## What we store, and where
+## Visitor addresses and limits
+
+Cloud uses your internet address, called an IP address, to limit requests, failed access attempts, pairing and new desk connections. People on the same network can share limits. For IPv6, the cloud groups nearby addresses by network prefix rather than counting each full address separately. When the request comes through a configured trusted web proxy, the service can use the visitor address supplied by that proxy; otherwise it uses the address of the direct connection. These counters are kept in bounded memory, not in a profile or on disk. An expired counting window stops counting against you; its address entry can stay in memory until reuse, eviction or restart.
+
+## What is kept, and where
 
 | Data | Where | How long |
 |---|---|---|
-| A random device id (a UUID the app makes on first run) | Your phone (Even app storage) and in the cloud's memory | Until you clear the app's storage; cloud forgets it after 7 days idle or a restart |
-| Your sample workspace (fictional inbox, your draft notes, sent reviews) | Cloud memory, private to your device id | Until reset, 7 days idle, or a restart |
-| A pairing token for your desk | Your phone, plus a SHA-256 hash in cloud memory | Until you press Disconnect, or the cloud restarts |
-| The desk's secret | Your computer (`apps/server/.data/desk.json`, owner-only), plus a hash in cloud memory | Until you delete the file |
-| Pairing codes | A hash in cloud memory | 10 minutes, single use |
-| Your review drafts, cached decks, your last-reviewed text for "changed since your review" | Your computer (`apps/server/.data`) | Until you delete them |
-| T3, Notion, Google and Telegram tokens | Your computer, in `.env` and `.data` (Google token is owner-only) | Until you delete them |
+| Device ID and pairing token | The app's local storage. Cloud checks the device ID and keeps a hash of the token in memory. | The app keeps its device ID until storage is cleared. Cloud pairing ends when revoked or when the cloud restarts. |
+| One-time pairing code | A hash in cloud memory | Up to 10 minutes; single use |
+| Sample activity: fictional work, notes and simulated sends | Cloud memory, separated by device ID | Until reset, eviction, 7 days of inactivity, or restart |
+| Desk credentials, review drafts, cached work, last-reviewed text and Telegram topic state | On your computer. Telegram topic state can include copies of posted text as well as message IDs. | Until replaced or removed; there is no general automatic deletion period for these files |
+| Earlier notes and a Gmail no-resend marker with the saved note, when needed | In the app's local storage, separated by workspace | No timed expiry; clearing app storage removes local copies |
+| T3 reply, steer and approval send records | On your desk: hashes for matching an attempt, and outcome fields, not the instruction text | Results expire after 30 days and are cleaned up on access. Hash-only duplicate checks and approval reservations have no automatic expiry. |
+| Gmail send records | On your desk: a hash of the draft ID and whether the send is pending or accepted; no body or recipient in the record | No automatic expiry; keep these records to prevent a repeat send |
 
-The cloud has no database. We do not collect your name, email, location, contacts or advertising ids.
+A cloud restart clears its sample and pairing state. It does not remove anything kept on your device, your desk, or the connected services. Pinpoint does not require a separate Pinpoint account or use advertising identifiers.
 
-## Your voice
+## Voice
 
-The glasses record only after you tap, and stop about 1.2 seconds after you stop talking (30 seconds at most). The audio is sent as one request and transcribed:
+Recording starts when you choose a voice action. It normally stops after about 1.2 seconds of silence and is capped at 30 seconds by the app. The cloud sample accepts up to 30 seconds; the desk accepts up to 25 seconds. An offline simulator example can use a scripted transcript instead. Cloud sample recordings are transcribed by Whisper on the server. In a paired session, the audio goes through the relay to your desk. The desk tries the configured T3 speech-to-text service when available and otherwise uses Whisper. If you configured a remote T3 server, the audio can go there.
 
-- **Sample workspace:** by whisper.cpp on the Pinpoint Cloud server. The temporary audio file is deleted as soon as the text is produced.
-- **Paired desk:** the audio passes through the cloud to your computer, which transcribes it there.
+The Whisper process uses a temporary audio file, which Pinpoint deletes when the transcription attempt ends. Pinpoint does not keep an audio archive. The transcription can be kept as a note, used in an Ask or edit request, or included in a message you send.
 
-Only the text is kept, as your note. Audio is never stored.
+## Connected services
 
-## When you connect your computer (desk pairing)
+| Service | What it can receive |
+|---|---|
+| DeepSeek and other configured review models | The desk may send work text and relevant context for choosing review points, text and a question for Ask, or an affected sentence and your instruction for an edit. If DeepSeek is enabled for the cloud sample, it may receive the sample question and a fictional excerpt to phrase an answer. A question you dictate can contain real personal information even in the sample. The provider's own terms apply. |
+| T3 Code | Pinpoint uses your selected projects. Your replies, changes, approvals and steering instructions are recorded in the corresponding thread. Pinpoint does not approve shell commands or permission prompts. |
+| Notion | Pinpoint reads pages shared for review. It can post your comment and update the review status. When linked notes are configured, it can also look up context for a review. |
+| Gmail | Pinpoint loads drafts matching the configured query, a dedicated label by default. It uses Google's `gmail.modify` permission, which does not allow permanent deletion. Only supported plain-text drafts with one visible recipient can be sent from Pinpoint. It checks the reviewed version and sends the approved text to Gmail. Gmail acceptance does not prove recipient delivery. |
+| Telegram | If you enable the bot, it can automatically post review items and source text in the configured private group. It can also post notes, surrounding text on request and send receipts. Group members and Telegram can see those posts. Gmail Send needs an explicit list of allowed users and a separate confirmation. Telegram's own terms apply. |
+| Even Realities | Even's app and hub handle the glasses connection, installation and your Even account. |
 
-Your computer connects **out** to Pinpoint Cloud. When your glasses ask for your inbox, the cloud forwards the request over that connection and forwards the answer back. The cloud does not parse, store or log these requests or answers. Our logs contain only the route name, the status, how long it took and an 8-character hash of the device id. No query strings, no bodies.
-
-Important: this is **not end-to-end encrypted**. The cloud ends the TLS connection, so while a request is in flight the cloud process can see it. We do not keep it. If that trade-off is not acceptable for your work, run Pinpoint only on the sample workspace, or on your own network with the local server (`npm run demo` or live mode).
-
-To stop: press **Disconnect** on the phone page, or run `npm run desk -- --unpair-all` on your computer.
-
-## Other services that see your content
-
-Pinpoint is useful because it connects to services you already use. Each sees what it normally would, plus what you choose to send:
-
-| Service | When | What it receives |
-|---|---|---|
-| **DeepSeek API** | On your desk, when the reviewer model is on (it sorts long output and answers questions). In Pinpoint Cloud, to word the answer when you Ask about the sample. | On the desk: the text of the work under review (an agent reply, a page, a draft) and your question or edit. In the cloud sample: the fictional sample text and your transcribed question, at most 20 a minute per device and 2,000 a day in total; past that, the exact source sentence is shown without a model. Prompts are not logged by Pinpoint. DeepSeek's own terms apply. |
-| **T3 Code** | Live desk | Your review, as a normal message in the thread |
-| **Notion** | Live desk | Your note, as a comment on a block; the page status |
-| **Gmail** | Live desk | Your edited draft; Gmail sends it only after you send it |
-| **Telegram** | If you configure a bot | The review items you choose, in a private group you own. Telegram's terms apply. |
-| **Even Realities** | Always | Even's app and hub handle the glasses connection, installation and your Even account |
-
-Pinpoint reads only what you point it at: the T3 projects named in `T3_PROJECTS`, the Notion database you share with the integration, and Gmail drafts under one label. The Gmail permission is `gmail.modify`, which cannot permanently delete mail.
-
-## Safety by design
-
-- **Pinpoint does not write from nothing.** It reviews work that exists. A correction you speak is applied by exact rules first ("net-45, not net-60"). If a model has to rewrite one sentence, the server checks that nothing else changed.
-- **Everything shown can be traced.** Each line is an exact quote of the source. Answers to your questions quote the sentence they came from, or say they found none.
-- **Undo.** A 5 second countdown precedes every send from the glasses. A Gmail send from Telegram asks for a second confirmation on your phone.
-- **No command approvals.** Pinpoint never approves shell commands or permission prompts for an agent.
-- **Rate limits** protect the service: 300 requests a minute per IP, 120 per device, 20 voice requests per minute per device, 5 pairing attempts per 10 minutes. Request bodies are capped (64 KB JSON, 30 seconds of audio, 2 MB through the relay).
-- **Isolation.** Every device has its own sample workspace. One device cannot see another's.
+Connector credentials are configured on the desk and are not given to the glasses or relay for connector access. The paired app uses separate credentials for the pairing connection.
 
 ## Your choices
 
-- Use only the free sample workspace. Nothing about you is connected.
-- Disconnect your computer at any time. The phone returns to the sample.
-- Delete `apps/server/.data` on your computer to remove everything Pinpoint cached.
-- Revoke access from the services themselves: your Notion integrations page, your Google account's third-party access page, and @BotFather for the Telegram bot.
-- Clear the Even app's storage for Pinpoint to remove the device id.
+- Use the sample without connecting your accounts. Do not dictate sensitive information if you do not want it processed by the voice service or a configured review model.
+- Press **Disconnect** on the phone page to end pairing. Clear app storage to remove local data as well.
+- Revoke connector access in the original services. Disconnecting does not remove material already posted in T3, Notion, Gmail or Telegram.
+- To remove desk data, stop the desk and manage its files on your computer. Keep duplicate-send records if you intend to run the same desk again; removing them also removes that copy of the safeguards.
 
-## Children
+## Contact
 
-Pinpoint is not directed at children.
-
-## Changes and contact
-
-If this page changes, the date at the top changes. Questions: open an issue at https://github.com/sonozaki7/pinpoint/issues. Source: https://github.com/sonozaki7/pinpoint.
-
-## Notes for maintainers (not part of the site page)
-
-- Everything above is checked against `docs/desk-pairing.md`, `apps/server/CLOUD.md`, `apps/server/src/cloud/limits.ts` and `apps/server/src/voice/service.ts` (temporary audio is removed in a `finally`).
-- Before store review: the Even app's own privacy policy and store listing must cover each permission (network, microphone); this page can be linked from the listing.
+Questions: open an issue at https://github.com/sonozaki7/pinpoint/issues without including private work, credentials or recordings. Pinpoint is not directed at children.

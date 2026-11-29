@@ -2,6 +2,7 @@ import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { isDeskSecret, shortHash, sha256Hex } from '../relay/protocol.js';
+import { cloudClientIp, nginxProxyPeers } from './clientIp.js';
 import type { DeskHub, DeskSocket } from './deskHub.js';
 
 export const DESK_CONNECT_PATH = '/api/desk/connect';
@@ -9,6 +10,7 @@ export const DESK_CONNECT_PATH = '/api/desk/connect';
 export interface DeskSocketServerOptions {
   /** Ping every desk this often and drop sockets that miss a pong. */
   heartbeatMs?: number;
+  nginxProxy?: string;
   /** Test hook: one line per upgrade event. */
   log?: (line: string) => void;
 }
@@ -78,16 +80,10 @@ export function attachDeskSocket(
   const heartbeatMs = Math.max(1_000, options.heartbeatMs ?? 30_000);
   const wss = new WebSocketServer({ noServer: true, maxPayload: 6 * 1024 * 1024 });
   const alive = new WeakMap<WebSocket, boolean>();
+  const peers = nginxProxyPeers(options.nginxProxy);
 
   const onUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer): void => {
-    let pathname: string;
-    try {
-      pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
-    } catch {
-      reject(socket, 400, 'Bad Request');
-      return;
-    }
-    if (pathname !== DESK_CONNECT_PATH) {
+    if (request.method !== 'GET' || request.url !== DESK_CONNECT_PATH) {
       reject(socket, 404, 'Not Found');
       return;
     }
@@ -101,6 +97,9 @@ export function attachDeskSocket(
 
     // Only the hash goes any further; the raw secret is never stored.
     const deskId = sha256Hex(secret);
+    const visitor = cloudClientIp(request.socket.remoteAddress, peers,
+      typeof request.headers['x-real-ip'] === 'string' ? request.headers['x-real-ip'] : undefined,
+      typeof request.headers['cf-connecting-ip'] === 'string' ? request.headers['cf-connecting-ip'] : undefined);
     wss.handleUpgrade(request, socket, head, (ws) => {
       alive.set(ws, true);
       ws.on('pong', () => alive.set(ws, true));
@@ -108,7 +107,7 @@ export function attachDeskSocket(
       ws.on('error', () => {
         // Close follows; the hub clears the desk on close.
       });
-      const attached = hub.attach(deskId, toDeskSocket(ws));
+      const attached = hub.attach(deskId, toDeskSocket(ws), visitor);
       if (!attached) return;
       log(`[desk] upgrade desk=${shortHash(deskId)}`);
     });
@@ -117,6 +116,7 @@ export function attachDeskSocket(
   server.on('upgrade', onUpgrade);
 
   const heartbeat = setInterval(() => {
+    hub.sweep();
     for (const ws of wss.clients) {
       if (alive.get(ws) === false) {
         ws.terminate();

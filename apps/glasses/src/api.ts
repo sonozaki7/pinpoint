@@ -3,35 +3,44 @@ import {
   DEVICE_HEADER,
   SAMPLE_HEADER,
   TOKEN_HEADER,
-  type AgentStatus,
   type AskResult,
   type Deck,
   type EditResult,
   type Health,
-  type InboxItem,
+  type InboxResponse,
   type PairResult,
   type PreviewResult,
   type ReviewDraft,
+  type ReviewSendInput,
   type SendResult,
   type TaskResult,
+  type ThreadLive,
+  type ThreadMessageInput,
+  type ThreadMessageResult,
 } from "../../../shared/contract";
 import { getDeskToken, getDeviceId } from "./device";
 import { DEFAULT_PERSONA, type SamplePersona } from "./model";
 
+export type BeforeDispatch = () => boolean;
+type Options = RequestInit & { beforeDispatch?: BeforeDispatch };
+
 export interface PinpointApi {
   readonly mode: "live" | "demo";
-  inbox(): Promise<{ items: InboxItem[]; updatedAt: string; status?: AgentStatus }>;
+  inbox(): Promise<InboxResponse>;
   health(): Promise<Health>;
-  deck(threadId: string): Promise<Deck | { pending: true }>;
+  deck(threadId: string, signal?: AbortSignal): Promise<Deck | { pending: true }>;
+  getReview?(threadId: string): Promise<ReviewDraft>;
   putReview(draft: ReviewDraft): Promise<ReviewDraft>;
   preview(threadId: string, draft?: ReviewDraft): Promise<PreviewResult>;
-  send(threadId: string): Promise<SendResult>;
+  send(threadId: string, reviewed?: ReviewSendInput, requestKey?: string, beforeDispatch?: BeforeDispatch): Promise<SendResult>;
+  live?(threadId: string, signal?: AbortSignal): Promise<ThreadLive>;
+  message?(threadId: string, input: ThreadMessageInput, requestKey: string, beforeDispatch?: BeforeDispatch): Promise<ThreadMessageResult>;
   /** Apply one spoken note to a 'draft' sentence; the reply carries the new sentence. */
-  edit(threadId: string, pointId: string, text: string): Promise<EditResult>;
+  edit(threadId: string, pointId: string, text: string, anchor?: { quote?: string; sourceMessageId: string; sourceVersion?: string }): Promise<EditResult>;
   /** Ask about the output; the answer cites an exact source sentence and its point. */
   ask?(threadId: string, question: string): Promise<AskResult>;
   /** Hand a new job to an agent ("Find a dentist open Saturday..."). */
-  task?(text: string): Promise<TaskResult>;
+  task?(text: string, requestKey?: string, beforeDispatch?: BeforeDispatch): Promise<TaskResult>;
   /** Choose the cloud sample story (sent as X-Pinpoint-Sample). Mock and cloud only. */
   setSample?(persona: SamplePersona): void;
   /**
@@ -41,7 +50,7 @@ export interface PinpointApi {
   voice(
     pcm: Uint8Array,
     context?: { threadId: string; pointId?: string },
-    purpose?: "note" | "ask" | "task",
+    purpose?: "note" | "ask" | "task" | "reply" | "steer",
   ): Promise<{ text: string; verdict?: "object" | "note" }>;
   phone(threadId: string, pointId: string): Promise<{ ok: boolean; link?: string }>;
   resetSample(): Promise<void>;
@@ -117,12 +126,18 @@ export class ApiFailure extends Error {
   readonly kind: "network" | "http";
   /** HTTP status when known; 503 means a paired desk is offline. */
   readonly status?: number;
+  readonly timedOut: boolean;
+  readonly responseCode?: string;
+  readonly responseError?: string;
 
-  constructor(kind: "network" | "http", message: string, status?: number) {
+  constructor(kind: "network" | "http", message: string, status?: number, response?: { code?: string; error?: string }, timedOut = false) {
     super(message);
     this.name = "ApiFailure";
     this.kind = kind;
     this.status = status;
+    this.timedOut = timedOut;
+    this.responseCode = response?.code;
+    Object.defineProperty(this, "responseError", { value: response?.error, enumerable: false });
   }
 }
 
@@ -161,9 +176,10 @@ export class HttpPinpointApi implements PinpointApi {
 
   private async attempt(
     path: string,
-    init: RequestInit,
+    init: Options,
     timeoutMs: number,
     withDeviceHeader: boolean,
+    allowedStatus: readonly number[] = [],
   ): Promise<Response> {
     const headers = new Headers(init.headers);
     headers.set("Accept", "application/json");
@@ -172,25 +188,33 @@ export class HttpPinpointApi implements PinpointApi {
     if (token) headers.set(TOKEN_HEADER, token);
     // Only a non-default story adds a header, so the default flow adds nothing new to CORS.
     if (this.sample !== DEFAULT_PERSONA && !token) headers.set(SAMPLE_HEADER, this.sample);
+    const { beforeDispatch, ...fetchOptions } = init;
+    // Device and pairing credentials may be asynchronous. No await follows
+    // this final permission check before fetch starts.
+    if (beforeDispatch && !beforeDispatch()) throw new Error("Write cancelled before dispatch");
     let response: Response;
+    const timeout = AbortSignal.timeout(timeoutMs);
     try {
       response = await fetch(this.base + path, {
-        ...init,
+        ...fetchOptions,
         cache: "no-store",
         redirect: "error",
         credentials: "omit",
         headers,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
       });
     } catch {
-      throw new ApiFailure("network", `${init.method ?? "GET"} ${path}: network error`);
+      throw new ApiFailure("network", `${init.method ?? "GET"} ${path}: network error`, undefined, undefined, timeout.aborted);
     }
     if (response.status === 202) return response;
-    if (!response.ok) {
+    if (!response.ok && !allowedStatus.includes(response.status)) {
+      const payload = await response.json().catch(() => null) as { code?: unknown; error?: unknown; message?: unknown } | null;
       throw new ApiFailure(
         "http",
         `${init.method ?? "GET"} ${path}: HTTP ${response.status}`,
         response.status,
+        { code: typeof payload?.code === "string" ? payload.code : undefined,
+          error: typeof payload?.error === "string" ? payload.error : typeof payload?.message === "string" ? payload.message : undefined },
       );
     }
     return response;
@@ -198,9 +222,10 @@ export class HttpPinpointApi implements PinpointApi {
 
   private async request(
     path: string,
-    init: RequestInit,
+    init: Options,
     timeoutMs: number,
     retry: boolean,
+    allowedStatus: readonly number[] = [],
   ): Promise<Response> {
     const cloud = this.base === CLOUD_URL;
     // Local demo servers reject unknown CORS headers. Try the header once, then
@@ -209,15 +234,15 @@ export class HttpPinpointApi implements PinpointApi {
     let lastError: unknown;
     for (let attempt = 0; attempt < attempts; attempt++) {
       try {
-        return await this.attempt(path, init, timeoutMs, this.deviceHeader);
+        return await this.attempt(path, init, timeoutMs, this.deviceHeader, allowedStatus);
       } catch (error) {
         lastError = error;
-        if (!isNetworkFailure(error)) throw error;
+        if (init.signal?.aborted || !isNetworkFailure(error)) throw error;
       }
     }
     if (retry && this.deviceHeader && !cloud) {
       try {
-        const response = await this.attempt(path, init, timeoutMs, false);
+        const response = await this.attempt(path, init, timeoutMs, false, allowedStatus);
         this.deviceHeader = false;
         console.info("[pinpoint] server does not accept the device header; continuing without it");
         return response;
@@ -230,7 +255,7 @@ export class HttpPinpointApi implements PinpointApi {
 
   private async json<T>(
     path: string,
-    init: RequestInit,
+    init: Options,
     timeoutMs: number,
     retry = false,
   ): Promise<T> {
@@ -239,7 +264,7 @@ export class HttpPinpointApi implements PinpointApi {
   }
 
   inbox() {
-    return this.json<{ items: InboxItem[]; updatedAt: string }>(
+    return this.json<InboxResponse>(
       "/api/inbox",
       { method: "GET" },
       TIMEOUTS.inbox,
@@ -251,15 +276,46 @@ export class HttpPinpointApi implements PinpointApi {
     return this.json<Health>("/api/health", { method: "GET" }, TIMEOUTS.inbox, true);
   }
 
-  async deck(threadId: string) {
+  async deck(threadId: string, signal?: AbortSignal) {
     const response = await this.request(
       `/api/deck/${encodeURIComponent(threadId)}`,
-      { method: "GET" },
+      { method: "GET", signal },
       TIMEOUTS.deck,
       true,
     );
     if (response.status === 202) return { pending: true } as const;
     return await response.json() as Deck;
+  }
+
+  async live(threadId: string, signal?: AbortSignal): Promise<ThreadLive> {
+    const live = await this.json<ThreadLive>(`/api/thread/${encodeURIComponent(threadId)}/live`,
+      { method: "GET", signal }, 6_000);
+    if (live?.threadId !== threadId || !["working", "needs-you", "idle", "failed"].includes(live.state) ||
+      !Array.isArray(live.progress) || live.progress.some(line => typeof line !== "string")) {
+      throw new Error("Unrecognized thread status");
+    }
+    return live;
+  }
+
+  async message(threadId: string, input: ThreadMessageInput, requestKey: string, beforeDispatch?: BeforeDispatch): Promise<ThreadMessageResult> {
+    const response = await this.request(`/api/thread/${encodeURIComponent(threadId)}/message`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey },
+      body: JSON.stringify(input),
+      beforeDispatch,
+    }, TIMEOUTS.send, false, [400, 403, 404, 409, 422, 502, 503, 504]);
+    const result = await response.json().catch(() => null) as ThreadMessageResult | null;
+    if (result?.threadId === threadId && (result.ok === false || (result.ok === true && response.ok &&
+      (result.mode === undefined || ["started", "queued", "steered"].includes(result.mode))))) return result;
+    const problem = result as { code?: string; error?: string } | null;
+    if (problem?.code === "desk_update_required" || problem?.code === "client_update_required") {
+      throw new ApiFailure("http", "Thread write unavailable", response.status, problem);
+    }
+    return { ok: false, threadId, code: "send_unconfirmed", error: "Send unconfirmed. Check T3." };
+  }
+
+  getReview(threadId: string) {
+    return this.json<ReviewDraft>(`/api/review/${encodeURIComponent(threadId)}`, { method: "GET" }, TIMEOUTS.review);
   }
 
   putReview(draft: ReviewDraft) {
@@ -278,19 +334,28 @@ export class HttpPinpointApi implements PinpointApi {
     }, TIMEOUTS.review);
   }
 
-  send(threadId: string) {
-    return this.json<SendResult>(`/api/review/${encodeURIComponent(threadId)}/send`, {
+  async send(threadId: string, reviewed?: ReviewSendInput, requestKey?: string, beforeDispatch?: BeforeDispatch) {
+    const response = await this.request(`/api/review/${encodeURIComponent(threadId)}/send`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: "{}",
-    }, TIMEOUTS.send);
+      headers: { "Content-Type": "application/json", ...(requestKey ? { "Idempotency-Key": requestKey } : {}) },
+      body: JSON.stringify({ sourceVersion: reviewed?.sourceVersion, revision: reviewed?.revision }),
+      beforeDispatch,
+    }, TIMEOUTS.send, false, [502]);
+    // Desktop review sends may return a typed failure with HTTP 502.
+    const result = await response.json().catch(() => null) as SendResult | null;
+    if (result && (result.ok === false || (result.ok === true && response.ok &&
+      ["t3", "notion", "gmail", "demo-log", "sample"].includes(result.delivered)))) return result;
+    throw new ApiFailure("http", "Unrecognized review send result", response.status, {
+      code: typeof result?.code === "string" ? result.code : undefined,
+      error: typeof result?.error === "string" ? result.error : undefined,
+    });
   }
 
-  edit(threadId: string, pointId: string, text: string) {
+  edit(threadId: string, pointId: string, text: string, anchor?: { quote?: string; sourceMessageId: string; sourceVersion?: string }) {
     return this.json<EditResult>(`/api/edit/${encodeURIComponent(threadId)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pointId, text }),
+      body: JSON.stringify({ pointId, text, ...anchor }),
     }, TIMEOUTS.review);
   }
 
@@ -302,11 +367,12 @@ export class HttpPinpointApi implements PinpointApi {
     }, TIMEOUTS.ask);
   }
 
-  task(text: string) {
+  task(text: string, requestKey?: string, beforeDispatch?: BeforeDispatch) {
     return this.json<TaskResult>("/api/task", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(requestKey ? { "Idempotency-Key": requestKey } : {}) },
       body: JSON.stringify({ text }),
+      beforeDispatch,
     }, TIMEOUTS.task);
   }
 

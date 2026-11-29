@@ -102,7 +102,16 @@ const grayOf = (tone: Tone): string => {
 export function paintCell(ctx: CanvasRenderingContext2D, cell: Cell): void {
   const color = grayOf(cell.tone);
   if (cell.kind === "icon") paintIcon(ctx, cell.icon, cell.x, cell.y, cell.size, color, 2.3);
-  else paintProject(ctx, cell.project, cell.x, cell.y, cell.size, color);
+  else if (cell.kind === "project") paintProject(ctx, cell.project, cell.x, cell.y, cell.size, color);
+  else {
+    ctx.save();
+    ctx.fillStyle = color;
+    ctx.font = `500 ${cell.size}px ${SANS}`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(cell.text, cell.x, cell.y, 106);
+    ctx.restore();
+  }
 }
 
 /** One image container's pixels: gray icons on black. Black is unlit on the glasses, so it reads as clear. */

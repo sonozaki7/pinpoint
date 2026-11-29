@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { NotionConnector, NOTION_API_VERSION } from '../src/connectors/notion.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -415,5 +415,66 @@ describe('NotionConnector.createTask', () => {
     const task = await notion.createTask({ title: 'No due date' });
     expect(task.id).toBe('p9');
     expect(calls.some((url) => url.endsWith('/data_sources/ds-direct'))).toBe(true);
+  });
+});
+
+
+describe('Notion mutation acknowledgements', () => {
+  const comment = (notion: NotionConnector) => notion.commentOnBlock('exact-block', 'Fixture comment');
+  const refusal = (status: number, code: string) => jsonResponse({object:'error',status,code},status);
+
+  it.each([
+    ['lost reply', async () => {throw new TypeError('connection dropped after upload');}],
+    ['timeout', async () => {throw new DOMException('aborted','TimeoutError');}],
+    ['5xx', async () => refusal(503,'service_unavailable')],
+    ['529', async () => refusal(529,'service_overload')],
+    ['unreadable body', async () => new Response(new ReadableStream({start(controller) {
+      controller.error(new TypeError('response body truncated'));
+    }}))],
+    ['invalid JSON', async () => new Response('not a Notion reply')],
+    ['no write acknowledgement', async () => jsonResponse({})],
+    ['unverifiable rate limit', async () => jsonResponse({},429)],
+  ] as const)('does not retry a block comment after %s', async (_name, response) => {
+    const fetchImpl = vi.fn<typeof fetch>(response);
+    const notion = new NotionConnector({token:'fixture-only',fetchImpl,retryDelay:0});
+    await expect(comment(notion)).rejects.toMatchObject({
+      code:'send_unconfirmed',message:'Send unconfirmed. Check Notion.',
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const init = fetchImpl.mock.calls[0]![1];
+    expect(init).toMatchObject({method:'POST',redirect:'error'});
+    expect(JSON.parse(String(init?.body)).parent).toEqual({block_id:'exact-block'});
+  });
+
+  it.each([[429,'rate_limited'],[400,'validation_error'],[403,'restricted_resource']] as const)(
+    'treats structured %i %s as a refusal, but never retries the write', async (status,code) => {
+      const fetchImpl = vi.fn<typeof fetch>(async () => refusal(status,code));
+      const notion = new NotionConnector({token:'fixture-only',fetchImpl,retryDelay:0});
+      await expect(comment(notion)).rejects.toMatchObject({name:'NotionWriteRefusedError',status});
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    });
+
+  it('tries a status change and task creation at most once after a 5xx', async () => {
+    const writes: string[] = [];
+    const fetchImpl = vi.fn<typeof fetch>(async (url,init) => {
+      const target = String(url);
+      if (init?.method === 'GET') {
+        return target.includes('/databases/') ? jsonResponse({data_sources:[{id:'ds-1'}]}) : jsonResponse(taskSchema);
+      }
+      writes.push(init?.method ?? '');
+      return refusal(500,'internal_server_error');
+    });
+    const notion = new NotionConnector({token:'fixture-only',fetchImpl,retryDelay:0,tasksDb:'tasks',reviewDb:'review'});
+    await expect(notion.setReviewStatus('page','Approved')).rejects.toMatchObject({code:'send_unconfirmed'});
+    await expect(notion.createTask({title:'Fixture task'})).rejects.toMatchObject({code:'send_unconfirmed'});
+    expect(writes).toEqual(['PATCH','POST']);
+  });
+
+  it('still retries a Notion search: the POST endpoint only reads', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(refusal(500,'internal_server_error'))
+      .mockResolvedValueOnce(jsonResponse({results:[]}));
+    const notion = new NotionConnector({token:'fixture-only',fetchImpl,retryDelay:0});
+    expect(await notion.search('Fixture',1)).toEqual([]);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 });

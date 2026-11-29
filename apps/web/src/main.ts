@@ -1,28 +1,37 @@
 import "./site.css";
-import type { AppId, InboxItem } from "../../../shared/contract";
+import type { AppId, Deck, InboxItem } from "../../../shared/contract";
 import { MENU, MENU_ICON, pageFor, type PageModel } from "../../glasses/src/display";
 import {
-  adoptInbox, applyAsk, applyEdit, applyHealth, applyTask, applyVoice, askFailed, beginAsk,
+  adoptInbox, applyAsk, applyEdit, applyHealth, applySentenceVoice, applyTask, applyVoice, askFailed, backToInbox, beginAsk,
   beginAskLoading, beginTask, beginTaskTranscribing, cancelCountdown, cancelTask, chooseOption,
-  clearFlash, clearNotes, countdownDue, countdownLeft, deckFailed, doubleTap, draftFor, endRecording,
+  clearFlash, clearNotes, collectDrafts, countdownDue, countdownLeft, deckFailed, doubleTap, draftFor, endRecording,
   finishSend, focusedPoint, initialState, isCatchUp, markLoading, markOffline, markSending, moveFocus,
-  noteFor, openDeck, press, receiptDue, recordingFailed, recordingTickDelay, routineGroupFocused,
+  openDeck, press, receiptDue, recordingFailed, recordingTickDelay,
   sendFailed, setFlash, setInboxFocus, setPersona, shouldAcceptSwipe, showReceipt, startCountdown,
-  startInboxCountdown, startMarkSeen, startReview, taskDue, taskFailed, taskHeard, wearChanged,
+  startMarkSeen, startReview, taskDue, taskFailed, taskHeard, wearChanged,
   RECEIPT_HOLD_MS, TASK_HOLD_MS, type Effect, type SamplePersona, type State,
 } from "../../glasses/src/model";
-import { composeReview } from "../../glasses/src/mock";
 import { applyEdit as editGrammar } from "../../../shared/edit";
 import { WebApi } from "./sim/api";
 import { LensPainter } from "./scene/display";
 import { RingController, type Gesture } from "./sim/gestures";
 import { MicRecorder } from "./sim/mic";
 import { Hand } from "./pov/hand";
+import { destinationFor, renderReceipt, sampleResult, tallyLine, type Sent, type SentReview } from "./pov/receipt";
+import { paintLens } from "./pov/lens";
 import {
-  destinationFor, renderReceipt, sampleReply, sampleResult, tallyLine, type Sent, type SentReview,
-} from "./pov/receipt";
+  openSection, resumeReading, reviewReadingPoint, showDecisions, showOutline,
+  showSource, startReading, suspendReading, tickReading, toggleReading, type ReadingSuspension,
+} from "../../glasses/src/reading-flow";
+import { readerPage } from "../../glasses/src/reader";
+import {
+  acceptLive, allowMessageSend, applyMessageFailure, attachReply, closeMessage, decisionsFor,
+  deliveryWords, messageHeard, newReplyId, openLive,
+} from "../../glasses/src/thread-flow";
+import { LivePoll } from "../../glasses/src/live-poll";
+import { confirmationFor } from "../../glasses/src/review-confirmation";
 import { iconNode } from "../../glasses/src/iconhtml";
-import { keyAction } from "../../../shared/controls";
+import { ACTIONS, GESTURES, keyAction, type ActionId } from "../../../shared/controls";
 import { appTileSvg, iconSvg, isIconId } from "../../../shared/icons";
 import type { Hero } from "./scene/hero";
 
@@ -46,16 +55,19 @@ const el = {
   skipGuide: $("#skip-guide") as HTMLButtonElement,
   guideText: $("#guide-text"),
   lensCanvas: $("#lens-canvas") as HTMLCanvasElement,
-  lensStatus: $("#lens-status"),
+  lensDisplay: $("#lens-display"),
+  gestureFeedback: $("#gesture-feedback"),
   persona: $("div.persona"),
   typeToggle: $("#type-toggle") as HTMLButtonElement,
   typeForm: $("#type-form") as HTMLFormElement,
-  typeInput: $("#type-input") as HTMLInputElement,
+  typeInput: $("#type-input") as HTMLTextAreaElement,
   typeStatus: $("#type-status"),
+  voiceToggle: $("#voice-toggle") as HTMLButtonElement,
+  voiceDisclosure: $("#voice-disclosure"),
+  typeCancel: $("#type-cancel") as HTMLButtonElement,
+  decideNow: $("#decide-now") as HTMLButtonElement,
   ring: $("#ring") as HTMLButtonElement,
-  ringHint: $("#ring-hint"),
   hand: $("#hand"),
-  handCap: $("#hand-cap"),
   toast: $("#toast"),
   toastText: $("#toast-text"),
   seeReceipt: $("#see-receipt") as HTMLButtonElement,
@@ -70,24 +82,24 @@ const el = {
   receiptClose: $("#receipt-close") as HTMLButtonElement,
 };
 
-type Purpose = "note" | "ask" | "task";
+type Purpose = "note" | "ask" | "task" | "reply" | "steer";
 
 const params = new URLSearchParams(location.search);
 const posterMode = params.has("poster");
 const painter = new LensPainter(el.lensCanvas);
-const hand = new Hand(el.hand, el.handCap);
-const recorder = new MicRecorder();
+const hand = new Hand(el.hand);
+let recorder = new MicRecorder();
+let micReady = false;
 
 let persona: SamplePersona = params.get("persona") === "everyday" ? "everyday" : "developer";
 let api = new WebApi(persona);
 let state: State = initialState({ demo: false, loading: true, cloud: false });
-state = { ...state, persona };
+state = { ...state, persona, legacyReview: false, readingWpm: 180 };
 
 let hero: Hero | null = null;
 let povOpen = false;
 let flewIn = false;
 let guideOn = true;
-let heroPossible = true;
 let inboxLoaded = false;
 let sceneSettled = false;
 let sendInFlight = false;
@@ -103,12 +115,16 @@ let clockTimer: ReturnType<typeof setTimeout> | undefined;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let resultTimer: ReturnType<typeof setTimeout> | undefined;
 let resizeTimer: ReturnType<typeof setTimeout> | undefined;
-let ringHintSeen = false;
+let visibilityResume: ReadingSuspension | undefined;
+let receiptResume: ReadingSuspension | undefined;
+let pausedBy = "";
+let gestureTimer: ReturnType<typeof setTimeout> | undefined;
+let openEpoch = 0;
+let lensSignature = "";
+const livePoll = new LivePoll(pollLive, 1_000);
 let sent: Sent | null = null;
-let usedHold = false;
 
 const tallies = new Map<string, { taps: number; sentences: number }>();
-const completed = new Set<string>();
 let taskTally = { taps: 0, sentences: 0 };
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -136,7 +152,7 @@ function announce(text: string): void {
 function showToast(): void {
   if (!sent || !povOpen) return;
   const line = tallyLine(sent);
-  const verb = sent.kind === "task" ? `Started in ${sent.agent}` : `Sent to ${sent.destination}`;
+  const verb = sent.kind === "task" ? `Sample task · ${sent.agent}` : `Sample receipt · ${sent.destination}`;
   el.toastText.textContent = line ? `${verb} · ${line}` : verb;
   el.toast.hidden = false;
 }
@@ -147,104 +163,115 @@ function hideToast(): void {
 
 /* ---------------- guide: one line at a time ---------------- */
 
-const FIRST_REVIEW: Record<string, string> = {
-  "login-fix": "Step 4 would sign out every customer. Tap, then say what to change.",
-  "payment-upgrade": "The agent is asking one question. Tap to see the answers.",
-  "launch-post": "This line promises everyone today. Tap, then say what it should say.",
-  "draft-priya": "It says net-60; your contract says net-45. Tap, then say the fix.",
-  "saturday-plan": "A picnic at 9°C and windy. Tap, then say what to change.",
-  "landlord-reply": "It accepts 5%; you agreed 3% on the phone. Tap, then say the fix.",
-  "school-newsletter": "It says Friday the 12th; the plan says Saturday the 13th. Tap, then say the fix.",
-};
+function readingStatus(): string {
+  if (receiptResume) return "Reading paused while the receipt is open.";
+  if (menuOpen() && state.reading) return "Reading paused while the menu is open.";
+  if (state.screen === "outline" && state.reading?.outlineUntil == null) {
+    return pausedBy || "Reading paused. Tap to start this section.";
+  }
+  if (state.screen === "reader" && !state.reading?.reader.playing) {
+    return pausedBy || "Reading paused. Choose Resume in the ring menu.";
+  }
+  return "";
+}
 
 function guideFor(): string {
+  const status = readingStatus();
+  if (status) return status;
   if (!guideOn || state.loading) return "";
   if (state.offline) return "The sample is unavailable. Tap to try again.";
-  if (transcribing) return "Turning that into words…";
-  if (state.recordingStartedAt !== null) {
-    if (state.task?.phase === "recording") return "Say what to start, then tap.";
-    if (state.asking) return "Ask your question, then tap.";
-    return "Say what to change, then tap. Say nothing and it counts as agreed.";
-  }
+  if (!el.typeForm.hidden) return "Check the words, then use them.";
+  if (state.transcribing || transcribing) return "Turning that into words…";
+  if (state.recordingStartedAt !== null) return micReady ? "Speak, then tap to stop." : "Waiting for the microphone…";
   switch (state.screen) {
-    case "inbox": {
-      if (state.workspace === "sample" && usedHold === false && completed.size > 0) {
-        return "Hold the ring for Ask, New task and more.";
-      }
-      const item = state.inbox[state.inboxFocus];
-      if (!item) return "All clear. Take them off, or hold the ring for more.";
-      if (state.welcome) return "You just put them on: your status, and what changed since you looked.";
-      if (item.kind === "catch-up") return "Tap to read what changed while you were away.";
-      return completed.size === 0
-        ? `Tap ${item.title} — ${item.summary.toLowerCase() || "it needs you"}.`
-        : `Tap ${item.title}, or scroll to another.`;
-    }
-    case "task": {
-      const phase = state.task?.phase;
-      if (phase === "confirm") return "Tap to start it.";
-      if (phase === "started") return "Handed off. It will show up when it needs you.";
-      return "";
-    }
-    case "countdown":
-      return state.sending ? "Sending…" : `Sending in ${countdownLeft(state, Date.now())}. Tap to undo.`;
-    case "receipt":
-      return "Sent.";
-    case "options":
-      return "Scroll to an answer, then tap. The recommended one is first.";
-    case "preview":
-      return "";
-    default:
-      break;
+    case "inbox": return state.inbox[state.inboxFocus] ? `Tap to open ${state.inbox[state.inboxFocus].title}.` : "No more sample items in this inbox.";
+    case "outline": return "Reading starts by itself.";
+    case "reader": return readerPage(state.reading!.reader)?.detail === "code"
+      ? "Tap to read the code." : "See something to change? Tap.";
+    case "source": return "Tap to pick a sentence in the original text.";
+    case "sentence": return state.editResult?.error ? "That edit didn’t apply. Tap to try different words."
+      : state.notes.length ? "Change saved. Choose Decide now."
+      : "Swipe to the sentence, then tap to say the change.";
+    case "decision": return state.reading?.reader.atEnd ? "Reading finished. Choose what happens next." : "Choose what happens next.";
+    case "countdown": return state.sending ? "Preparing the sample result…" : "Tap to undo before the timer ends.";
+    case "live": return state.live?.reply ? "Tap to read the sample agent’s new answer."
+      : state.live?.confirmed && state.live.snapshot.state === "working" ? "Tap to give the running agent a new instruction."
+      : "Waiting for a sample update.";
+    case "message": return "Review your words before continuing.";
+    case "receipt": return "Sample complete. Nothing was sent to a real account.";
+    case "options": return "Scroll to an answer, then tap.";
+    case "task": return state.task?.phase === "confirm" ? "Tap to start the sample task." : "";
+    default: return state.deckError ? "Could not open it. Tap to try again."
+      : state.deck ? "Tap to open the selected line." : "Opening…";
   }
-  if (state.deckError) return "Could not load it. Tap to try again.";
-  if (!state.deck) return "Opening…";
-  if (state.askLoading) return "Looking for the exact sentence…";
-  if (state.ask) return state.ask.pointId ? "Tap to jump to that line." : "Double-tap to go back.";
-  if (isCatchUp(state)) return "Scroll through the updates. Tap an agent’s line to open it.";
-  if (routineGroupFocused(state)) return "The rest is routine and already agreed. Scroll to what needs you.";
-  const point = focusedPoint(state);
-  if (!point) return "Tap Send. You have 5 seconds to undo.";
-  if (noteFor(state, point.id)) return "Scroll down to Send, then tap.";
-  if (point.kind === "question") return "Tap to choose an answer.";
-  const id = currentThreadId() ?? "";
-  if (point.flag || point.risk === "high") return FIRST_REVIEW[id] ?? `${point.glance}. Tap, then say what to change.`;
-  return "Scroll to the line marked CHECK.";
 }
 
 function updateGuide(): void {
   const text = guideFor();
-  el.guideText.textContent = text;
-  el.guideText.classList.toggle("is-empty", text.length === 0);
+  if (el.guideText.textContent !== text) el.guideText.textContent = text;
   el.skipGuide.textContent = guideOn ? "Skip guide" : "Show guide";
 }
 
 /* ---------------- painting ---------------- */
 
-function spokenPage(page: PageModel): string {
-  const rows = page.rows.map((row) =>
-    row.text.replace(/^>\s*/, "Selected: ").replace(/\s{2,}/g, " — ").trim());
-  const list = (page.list ?? []).map((row, index) => (index === page.listFocus ? `Selected: ${row}` : row));
-  return [page.title, page.subtitle, ...list, ...rows, page.pane ?? page.message ?? "", page.footer]
-    .filter(Boolean).join(". ");
-}
-
 function render(): void {
   const page = pageFor(state, Date.now());
+  el.seeReceipt.disabled = state.screen === "countdown" || state.sending;
+  if (state.screen === "message" && state.message?.stage === "voice" && !state.transcribing) {
+    const intent = state.message.input.intent === "steer" ? "Steer" : "Reply";
+    const listening = state.recordingStartedAt !== null;
+    page.subtitle = `${intent} · ${listening ? "Microphone" : "Type instead"}`;
+    page.body = [{ text: listening ? "Speak now, then tap to stop." : "Use the sample words or write your own.", brightness: 4 }];
+    if (!listening) page.footer = "";
+  }
   painter.draw(page);
   hero?.setDisplay();
-  const spoken = spokenPage(page);
-  if (spoken !== lastSpoken) {
-    lastSpoken = spoken;
-    el.lensStatus.textContent = spoken;
+  const signature = JSON.stringify(page);
+  if (signature !== lensSignature) {
+    lensSignature = signature;
+    paintLens(el.lensDisplay, page);
   }
   updateType();
   updateGuide();
+  // Announce meaningful transitions, not each page, tick or second of a run.
+  const selected = state.screen === "sentence" ? state.reading?.selected?.quote : undefined;
+  const live = state.screen === "live" ? state.live : null;
+  const status = [
+    state.screen === "reader" ? "Reading" : state.screen === "inbox" ? "Sample inbox"
+      : state.screen === "decision" ? "Decide what happens next" : state.screen === "sentence" ? "Sentence selected"
+      : state.screen === "countdown" ? "Sample action in five seconds. Tap to undo" : page.title,
+    state.screen === "outline" ? state.reading?.outlineUntil != null ? "Outline. Reading starts by itself" : "Outline. Choose a section" : "",
+    state.screen === "inbox" ? state.inbox[state.inboxFocus]?.title : "",
+    state.screen === "decision" ? decisionsFor(state)[state.decisionFocus]?.label : "",
+    selected, readingStatus(),
+    live?.reply ? "New sample reply" : live?.notice ?? (live?.confirmed && live.snapshot.state === "working" ? "Sample agent working" : ""),
+    state.flash?.text, state.editResult?.error,
+    !el.typeForm.hidden ? "Type instead" : state.recordingStartedAt !== null ? micReady ? "Microphone recording" : "Opening microphone" : "",
+    state.screen === "sentence" && state.notes.length && !state.pendingEdit ? `${state.notes.length} change saved. Decide now is available` : "",
+  ].filter(Boolean).join(". ");
+  if (status && lastSpoken !== status && povOpen) {
+    lastSpoken = status;
+    announce(status);
+  }
+  livePoll.setKey(povOpen && !document.hidden && live && !live.reply ? live.snapshot.threadId : null);
   scheduleClock();
 }
 
 function scheduleClock(): void {
   clearTimeout(clockTimer);
+  if (!povOpen || document.hidden) return;
   const now = Date.now();
+  const view = state.reading;
+  const due = state.screen === "outline" ? view?.outlineUntil : state.screen === "reader" ? view?.reader.nextAt : null;
+  if (due != null && !menuOpen()) {
+    const controls = view?.controlsUntil ?? 0;
+    clockTimer = setTimeout(() => {
+      if (!povOpen || document.hidden || menuOpen()) return;
+      state = state.screen === "outline" ? openSection(state, Date.now(), true) : tickReading(state, Date.now());
+      render();
+    }, Math.max(20, (controls > now ? Math.min(due, controls) : due) - now));
+    return;
+  }
   if (state.recordingStartedAt !== null) {
     const delay = recordingTickDelay(now, state.recordingStartedAt);
     if (delay <= 0) {
@@ -256,7 +283,7 @@ function scheduleClock(): void {
   }
   if (state.screen === "countdown" && state.countdownStartedAt !== null) {
     if (countdownDue(state, now)) {
-      if (!state.sending) void sendReview();
+      if (!state.sending) void (state.message ? sendThreadMessage() : sendReview());
       else clockTimer = setTimeout(render, 250);
       return;
     }
@@ -309,21 +336,69 @@ async function loadInbox(showLoading: boolean): Promise<void> {
   render();
 }
 
-async function openThreadItem(item: InboxItem): Promise<void> {
-  tally(item.threadId);
-  state = startReview(state, item);
+async function openThreadItem(item: InboxItem, reply?: Deck): Promise<void> {
+  if (sendInFlight) return;
+  const source = api;
+  const request = ++openEpoch;
+  pausedBy = "";
   closeMenu();
+  if (!reply) hideToast();
+  if (item.kind === "working" && !reply) {
+    state = openLive(state, item);
+    render();
+    return;
+  }
+  // A finished run may still have a working row in the old inbox.
+  if (reply) state = { ...state, inbox: state.inbox.map(row => row.threadId === item.threadId
+    ? { ...row, kind: "review", runId: undefined, startedAt: undefined, attention: reply.attention }
+    : row) };
+  state = startReview(state, item);
   render();
+  const current = () => source === api && request === openEpoch && state.loadingThreadId === item.threadId;
   try {
-    const deck = await api.deck(item.threadId);
-    if (state.loadingThreadId !== item.threadId) return;
-    if ("pending" in deck) throw new Error("pending");
-    state = openDeck(state, deck);
-    persistSoon();
+    const deck = reply ?? await source.deck(item.threadId);
+    const draft = await source.getReview(item.threadId);
+    if (!current()) return;
+    const reading = item.kind !== "catch-up" && (item.attention !== "question" || !!reply);
+    state = openDeck(collectDrafts({ ...state, legacyReview: !reading }, deck, draft), deck, !reading);
+    if (reading) state = startReading(state, true, document.hidden ? undefined : Date.now(), !reply);
     render();
   } catch {
-    if (state.loadingThreadId !== item.threadId) return;
-    state = deckFailed(state, "Could not load points. Tap to retry.", Date.now());
+    if (!current()) return;
+    state = deckFailed(state, "Could not open the sample. Tap to retry.", Date.now());
+    render();
+  }
+}
+
+function threadRow(threadId: string): InboxItem {
+  return state.inbox.find(row => row.threadId === threadId) ?? {
+    threadId, title: state.live?.snapshot.title ?? state.deck?.title ?? "Sample thread", app: "t3",
+    project: "", attention: "report", summary: "", updatedAt: new Date().toISOString(),
+    deckReady: true, pointCount: 0, draftNotes: 0,
+  };
+}
+
+async function pollLive(threadId: string, signal: AbortSignal): Promise<void> {
+  const source = api;
+  try {
+    const snapshot = await source.live(threadId);
+    if (signal.aborted) return;
+    state = acceptLive(state, snapshot);
+    const view = state.live;
+    if (view && newReplyId(view) && !view.reply) {
+      const deck = await source.deck(threadId);
+      if (!signal.aborted) {
+        state = attachReply(state, deck);
+        if (sent?.kind === "review" && sent.threadId === threadId) {
+          sent.reply = state.live?.reply?.sourceText?.replace(/^#{1,6} +/gm, "");
+          if (el.receipt.open) renderCard();
+        }
+      }
+    }
+    if (!signal.aborted) render();
+  } catch {
+    if (signal.aborted || !state.live) return;
+    state = { ...state, live: { ...state.live, error: "Sample update unavailable" } };
     render();
   }
 }
@@ -338,36 +413,67 @@ function persistSoon(): void {
   const draft = draftFor(state, Date.now());
   if (!draft) return;
   clearTimeout(saveTimer);
+  const source = api;
   saveTimer = setTimeout(() => {
-    void api.putReview(draft).catch(() => undefined);
+    void source.putReview(draft).catch(() => undefined);
   }, 200);
 }
 
 /* ---------------- gestures ---------------- */
 
-async function handleGesture(gesture: Gesture): Promise<void> {
-  if (!povOpen) return;
-  if (!ringHintSeen) {
-    ringHintSeen = true;
-    el.ringHint.classList.add("is-gone");
-  }
+function flashGesture(gesture: Gesture, action: string): void {
+  const name = GESTURES[gesture === "up" || gesture === "down" ? "swipe" : gesture].name;
+  el.gestureFeedback.textContent = `${name} · ${action}`;
+  clearTimeout(gestureTimer);
+  gestureTimer = setTimeout(() => { el.gestureFeedback.textContent = ""; }, 2_500);
   hand.play(gesture);
-  announce({ up: "Scrolled up", down: "Scrolled down", tap: "Tap", double: "Double-tap", hold: "Hold" }[gesture]);
+}
 
+async function handleGesture(gesture: Gesture): Promise<void> {
+  if (!povOpen || document.hidden || el.receipt.open || sendInFlight) return;
+  if (!el.typeForm.hidden) {
+    if (gesture === "double") {
+      flashGesture(gesture, ACTIONS.cancel.name);
+      cancelType();
+    }
+    return;
+  }
   if (menuOpen()) {
+    const action = gesture === "tap" ? menuEntries[menuIndex]?.label : gesture === "up" || gesture === "down" ? "Move in menu" : ACTIONS.close.name;
+    flashGesture(gesture, action ?? "No menu choice");
     menuGesture(gesture);
     return;
   }
   if (gesture === "hold") {
-    openMenu();
+    flashGesture(gesture, openMenu() ? ACTIONS.menu.name : "No menu here");
     return;
   }
+  const before = state;
+  const page = pageFor(before, Date.now());
+  const context = {
+    up: "swipe", down: "swipe", tap: "tap", double: "double",
+  } as const;
+  const cue = page.cues?.find(entry => entry.gesture === context[gesture]);
   if (gesture === "up" || gesture === "down") {
     const now = performance.now();
     if (!shouldAcceptSwipe(now, lastSwipeAt)) return;
     lastSwipeAt = now;
-    const before = state;
     state = moveFocus(state, gesture === "up" ? -1 : 1);
+    if (before.screen === "reader" || before.screen === "outline") {
+      pausedBy = before.screen === "reader" ? "Reading paused after a manual page turn. Resume in the menu."
+        : "Reading paused while you choose a section. Tap to start.";
+    }
+    const action: ActionId = before.screen === "sentence" ? "sentence"
+      : before.screen === "reader" || before.screen === "source" ? "page"
+      : before.screen === "outline" ? "section" : before.screen === "inbox" ? "items" : "options";
+    const changed = before.screen === "sentence" ? state.reading?.selected !== before.reading?.selected
+      : before.screen === "inbox" ? state.inboxFocus !== before.inboxFocus
+      : before.screen === "decision" ? state.decisionFocus !== before.decisionFocus
+      : before.screen === "outline" ? state.reading?.outlineFocus !== before.reading?.outlineFocus
+      : before.screen === "reader" || before.screen === "source"
+        ? state.screen !== before.screen || state.reading?.reader.pageIndex !== before.reading?.reader.pageIndex
+        : state !== before;
+    flashGesture(gesture, changed ? ACTIONS[action].name : "No move here");
     if (before.notes !== state.notes || before.seen !== state.seen) persistSoon();
     render();
     return;
@@ -376,37 +482,52 @@ async function handleGesture(gesture: Gesture): Promise<void> {
     const now = performance.now();
     if (now - lastDoubleAt < 340) return;
     lastDoubleAt = now;
-    await dispatch("double");
-    return;
-  }
-  if (state.screen === "inbox") {
-    const item = state.inbox[state.inboxFocus];
-    if (item && item.kind !== "catch-up") {
-      const entry = tally(item.threadId);
-      if (entry) entry.taps += 1;
-    }
   } else if (state.screen === "task") {
     taskTally.taps += 1;
-  } else if (state.screen !== "receipt") {
-    const entry = tally(currentThreadId());
+  } else {
+    const entry = tally(state.screen === "inbox" ? state.inbox[state.inboxFocus]?.threadId : currentThreadId());
     if (entry) entry.taps += 1;
   }
-  await dispatch("tap");
+  const action = gesture === "tap" && before.screen === "decision" ? decisionsFor(before)[before.decisionFocus]?.label
+    : cue ? ACTIONS[cue.action].name
+    : gesture === "double" ? ACTIONS.back.name
+    : before.screen === "reader" ? ACTIONS.pick.name : before.screen === "inbox" ? ACTIONS.open.name : undefined;
+  pausedBy = "";
+  await dispatch(gesture, action);
 }
 
-async function dispatch(kind: "tap" | "double"): Promise<void> {
+async function dispatch(kind: "tap" | "double", action?: string): Promise<void> {
   const before = state;
   const result = kind === "tap" ? press(state, Date.now()) : doubleTap(state);
   state = result.state;
+  const outcome = result.effect?.type === "record-start" ? "Type instead"
+    : result.effect?.type === "record-stop" ? ACTIONS.stop.name
+    : before.screen === "countdown" && state.screen !== "countdown" ? ACTIONS.undo.name
+    : before.screen === "reader" && state.screen === "source" ? ACTIONS.code.name
+    : before.screen === "reader" && state.screen === "sentence" ? ACTIONS.pick.name
+    : before.screen === "reader" && state.screen === "reader" ? "No selectable sentence on this page"
+    : state === before && !result.effect ? "No action here" : action ?? (kind === "tap" ? ACTIONS.select.name : ACTIONS.back.name);
+  flashGesture(kind, outcome);
+  if (before.screen === "reader" && state.screen === "reader" && !state.reading?.reader.playing) {
+    pausedBy = "No sentence on this page. Resume in the menu.";
+  }
+  if ((before.transcribing || transcribing) && kind === "double" && before.screen !== state.screen) {
+    recordToken++;
+    recorder.cancel();
+    transcribing = false;
+  }
   if (
     before.recordingStartedAt !== null && state.recordingStartedAt === null
     && result.effect?.type !== "record-stop"
   ) {
+    recordToken++;
     recorder.cancel();
   }
   if (before.notes !== state.notes || before.seen !== state.seen) persistSoon();
   render();
   if (result.effect) await runEffect(result.effect);
+  if (before.screen === "receipt" && state.screen === "inbox") showToast();
+  if (before.screen !== "inbox" && state.screen === "inbox") await loadInbox(false);
 }
 
 async function runEffect(effect: Effect): Promise<void> {
@@ -422,8 +543,11 @@ async function runEffect(effect: Effect): Promise<void> {
     case "send":
       await sendReview();
       break;
+    case "read-reply":
+      await openThreadItem(threadRow(effect.deck.threadId), effect.deck);
+      break;
     case "record-start":
-      await startRecording();
+      await offerType();
       break;
     case "record-stop":
       await stopRecording();
@@ -453,61 +577,89 @@ async function runEffect(effect: Effect): Promise<void> {
 
 /* ---------------- voice + typing ---------------- */
 
-recorder.onAutoStop = () => {
-  if (state.recordingStartedAt !== null) void stopRecording();
-};
-
 function purposeNow(): Purpose {
+  const intent = state.message?.input.intent;
+  if (intent === "reply" || intent === "steer") return intent;
   if (state.task?.phase === "recording" || state.task?.phase === "transcribing") return "task";
   if (state.asking || state.askLoading) return "ask";
   return "note";
 }
 
+async function offerType(): Promise<void> {
+  const purpose = purposeNow();
+  state = endRecording(state);
+  await openType(purpose);
+}
+
 async function startRecording(): Promise<void> {
-  if (state.recordingStartedAt === null) return;
+  if (el.typeForm.hidden || !povOpen || document.hidden) return;
+  const purpose = typePurpose;
   closeType();
+  const token = ++recordToken;
+  const active = new MicRecorder();
+  recorder = active;
+  micReady = false;
+  active.prime();
+  active.onAutoStop = () => {
+    if (token === recordToken && state.recordingStartedAt !== null) void stopRecording();
+  };
+  state = { ...state, recordingStartedAt: Date.now(), flash: null };
+  el.ring.focus({ preventScroll: true });
+  render();
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    // A permission prompt nobody answers must not leave "Listening" up forever.
     await Promise.race([
-      recorder.start(),
-      new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("mic timeout")), 12_000)),
+      active.start(),
+      new Promise<never>((_resolve, reject) => { timeout = setTimeout(() => reject(new Error("mic timeout")), 12_000); }),
     ]);
-  } catch {
-    recorder.cancel();
-    if (state.recordingStartedAt === null) return;
-    // No microphone here: keep the listening state so a typed sentence goes the same way.
-    state = setFlash(state, "No microphone. Type it instead.", Date.now(), 4_000);
-    await openType(purposeNow(), "Your browser blocked the microphone. Type it instead.");
+    if (token !== recordToken) return;
+    micReady = true;
     render();
+  } catch {
+    active.cancel();
+    if (token !== recordToken || state.recordingStartedAt === null) return;
+    state = endRecording(state);
+    await openType(purpose, "Microphone unavailable. Type instead.");
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
-/** Stop listening and move the model on to "turning it into words", whatever the purpose. */
+/** Stop listening and move the model on to "turning it into words". */
 function endListening(purpose: Purpose): void {
   if (purpose === "task") state = beginTaskTranscribing(state);
   else if (purpose === "ask") state = beginAskLoading(endRecording(state));
-  else state = endRecording(state);
+  else if (state.screen === "sentence" || state.screen === "message") {
+    state = { ...endRecording(state), transcribing: true };
+  } else state = endRecording(state);
 }
 
 async function stopRecording(): Promise<void> {
   if (state.recordingStartedAt === null) return;
   const purpose = purposeNow();
-  const threadId = state.deck?.threadId;
   const token = ++recordToken;
+  if (!micReady) {
+    recorder.cancel();
+    state = endRecording(state);
+    await openType(purpose, "No recording yet. Type instead.");
+    return;
+  }
+  micReady = false;
   endListening(purpose);
   transcribing = true;
   if (purpose === "note") state = setFlash(state, "Working...", Date.now(), 60_000);
   render();
-  const pcm = await recorder.stop();
-  if (token !== recordToken) return;
   try {
-    const result = await api.voice(pcm, threadId ? { threadId } : undefined, purpose);
+    const pcm = await recorder.stop();
+    if (token !== recordToken || !povOpen || document.hidden) return;
+    const result = await api.voice(pcm);
     if (token !== recordToken) return;
     transcribing = false;
     await takeWords(purpose, result.text, result.verdict);
   } catch {
     if (token !== recordToken) return;
     transcribing = false;
+    state = { ...state, transcribing: false };
     voiceFailed(purpose);
   }
 }
@@ -537,7 +689,11 @@ async function takeWords(purpose: Purpose, text: string, verdict?: "object" | "n
     return;
   }
   const beforeNotes = state.notes;
-  if (state.screen === "options") {
+  if (state.screen === "message") {
+    state = messageHeard(state, text, Date.now());
+  } else if (state.screen === "sentence") {
+    state = applySentenceVoice(state, text, Date.now());
+  } else if (state.screen === "options") {
     const point = focusedPoint(state);
     const index = point?.options?.findIndex((option) => option === text) ?? -1;
     state = index >= 0 ? chooseOption(state, index, Date.now()) : applyVoice({ ...state, screen: "review" }, text, Date.now(), verdict);
@@ -548,8 +704,8 @@ async function takeWords(purpose: Purpose, text: string, verdict?: "object" | "n
     const entry = tally(threadId);
     if (entry) entry.sentences += 1;
   }
-  persistSoon();
   closeType();
+  if (!state.pendingEdit) persistSoon();
   render();
   if (state.pendingEdit) await applyPendingEdit();
 }
@@ -570,14 +726,20 @@ async function answerQuestion(threadId: string | undefined, question: string): P
 
 async function applyPendingEdit(): Promise<void> {
   const pending = state.pendingEdit;
-  if (!pending) return;
-  const before = state;
+  const draft = draftFor(state, Date.now());
+  if (!pending || !draft) return;
+  clearTimeout(saveTimer);
+  const source = api;
   try {
-    state = applyEdit(state, await api.edit(pending.threadId, pending.pointId, pending.text));
+    await source.putReview(draft);
+    const result = await source.edit(pending.threadId, pending.pointId, pending.text, pending.anchor);
+    if (state.pendingEdit !== pending || source !== api) return;
+    state = applyEdit(state, result);
   } catch {
+    if (state.pendingEdit !== pending || source !== api) return;
     state = applyEdit(state, { ok: false, pointId: pending.pointId, before: "", error: "Couldn't change this line" });
   }
-  if (before.notes !== state.notes) persistSoon();
+  persistSoon();
   render();
 }
 
@@ -601,9 +763,11 @@ function workingEdit(quote: string, why: string | undefined, suggestion: string)
 }
 
 function typeContext(): Purpose | null {
-  if (transcribing) return null;
+  if (transcribing || state.transcribing || state.pendingEdit || state.sending) return null;
   if (state.recordingStartedAt !== null) return purposeNow();
-  if (state.screen === "task" && (state.task?.phase === "error")) return "task";
+  if (state.screen === "message" && state.message?.stage === "voice") return purposeNow();
+  if (state.screen === "sentence" && state.reading?.selected && !state.staleReview) return "note";
+  if (state.screen === "task" && (state.task?.phase === "error" || state.task?.phase === "recording")) return "task";
   if ((state.screen === "review" || state.screen === "options") && state.deck && !state.askLoading) {
     return focusedPoint(state) ? "note" : null;
   }
@@ -612,29 +776,44 @@ function typeContext(): Purpose | null {
 
 function updateType(): void {
   const can = typeContext() !== null;
+  if (!can && !el.typeForm.hidden) closeType();
   const open = !el.typeForm.hidden;
   el.typeToggle.hidden = !can || open;
-  if (!can && open) closeType();
+  el.voiceToggle.hidden = !open || !can;
+  el.voiceDisclosure.hidden = !open || !can;
+  el.decideNow.hidden = state.screen !== "sentence" || !state.notes.length || !can || open || state.recordingStartedAt !== null;
 }
 
 async function openType(purpose: Purpose, status = ""): Promise<void> {
+  const wasRecording = state.recordingStartedAt !== null;
+  if (wasRecording) {
+    recordToken++;
+    recorder.cancel();
+    micReady = false;
+    state = endRecording(state);
+  }
+  const token = ++recordToken;
   typePurpose = purpose;
   el.typeForm.hidden = false;
-  el.typeToggle.hidden = true;
   el.typeStatus.textContent = status;
   const threadId = state.deck?.threadId;
-  const point = focusedPoint(state);
+  const sentence = state.screen === "sentence" ? state.reading?.selected : undefined;
+  const point = sentence ? state.deck?.points.find(row => row.id === sentence.pointId) : focusedPoint(state);
+  const pointId = sentence?.pointId ?? point?.id;
+  el.typeInput.placeholder = purpose === "ask" ? "Ask about this…" : purpose === "task" ? "What should I start?"
+    : purpose === "note" ? "Say what to change…" : `Type your ${purpose === "steer" ? "instruction" : "reply"}…`;
+  el.typeInput.focus();
+  render();
   try {
-    const suggestion = await api.suggest(threadId ? { threadId, ...(point ? { pointId: point.id } : {}) } : undefined, purpose);
-    el.typeInput.placeholder = purpose === "ask" ? "Ask about this…" : purpose === "task" ? "What should I start?" : "Say what to change…";
-    el.typeInput.value = purpose === "note" && point?.kind === "draft"
-      ? workingEdit(point.quote, point.why, suggestion)
-      : suggestion;
+    const suggestion = await api.suggest(threadId ? { threadId, pointId } : undefined, purpose);
+    if (token !== recordToken || el.typeForm.hidden) return;
+    const quote = sentence?.quote ?? point?.quote;
+    el.typeInput.value = purpose === "note" && state.reviewApp === "gmail" && quote
+      ? workingEdit(quote, point?.why, suggestion) : suggestion;
     el.typeInput.select();
   } catch {
-    el.typeInput.value = "";
+    if (token === recordToken) el.typeInput.value = "";
   }
-  el.typeInput.focus();
 }
 
 function closeType(): void {
@@ -642,97 +821,119 @@ function closeType(): void {
   el.typeForm.hidden = true;
   el.typeStatus.textContent = "";
   el.typeInput.value = "";
-  updateType();
+}
+
+function cancelType(): void {
+  recordToken++;
+  closeType();
+  if (state.message?.stage === "voice") state = closeMessage(state);
+  else if (state.task?.phase === "recording") state = cancelTask(state);
+  else if (state.asking) state = askFailed(endRecording(state), "Question canceled.", Date.now());
+  render();
+  el.ring.focus({ preventScroll: true });
 }
 
 async function submitTyped(raw: string): Promise<void> {
   const text = raw.trim();
-  if (!text) return;
+  if (!text || el.typeForm.hidden) {
+    el.typeStatus.textContent = "Type a few words first.";
+    return;
+  }
   const purpose = typePurpose;
   recordToken++;
   recorder.cancel();
-  if (purpose === "task") {
-    if (state.task?.phase === "error" || state.screen !== "task") {
-      state = cancelTask(state);
-      state = beginTask(state, Date.now());
-    }
-    endListening("task");
-  } else if (purpose === "ask") {
-    if (state.recordingStartedAt === null && !state.askLoading) state = beginAsk(state, Date.now());
-    endListening("ask");
-  } else if (state.recordingStartedAt !== null) {
-    endListening("note");
-  }
+  if (purpose === "task" && state.task?.phase === "error") state = beginTask(cancelTask(state), Date.now());
+  if (purpose === "ask" && !state.asking && !state.askLoading) state = beginAsk(state, Date.now());
+  endListening(purpose);
   transcribing = false;
-  render();
+  closeType();
+  el.ring.focus({ preventScroll: true });
   await takeWords(purpose, text);
 }
 
 /* ---------------- send, mark seen, new task ---------------- */
 
-function snapshotReview(threadId: string): void {
-  const item = state.inbox.find((entry) => entry.threadId === threadId);
+function snapshotReview(threadId: string): SentReview {
+  const item = state.inbox.find(entry => entry.threadId === threadId);
   const deck = state.deck?.threadId === threadId ? state.deck : null;
-  const points = deck?.points ?? [];
   const app: AppId = item?.app ?? state.pendingSend?.app ?? state.reviewApp ?? "t3";
-  const notes = state.notes.map((note) => {
-    const point = points.find((entry) => entry.id === note.pointId);
-    return {
-      quote: point?.quote ?? "",
-      text: note.text ?? note.option ?? "",
-      ...(note.after !== undefined ? { after: note.after } : {}),
-      verdict: note.verdict,
-    };
-  });
-  const recipient = /\bto\s+([^:,·]+)/i.exec(item?.title ?? "")?.[1]?.trim();
+  const notes = state.notes.map(note => ({
+    quote: note.quote ?? deck?.points.find(entry => entry.id === note.pointId)?.quote ?? "",
+    text: note.text ?? note.option ?? "",
+    after: note.after,
+    verdict: note.verdict,
+  }));
   const entry = tallies.get(threadId);
-  const review: SentReview = {
-    kind: "review",
-    threadId,
-    app,
-    title: item?.title ?? threadId,
-    destination: destinationFor(app, recipient),
-    review: deck ? composeReview(deck, state.notes).message : "",
-    notes,
-    taps: entry?.taps ?? 0,
-    sentences: entry?.sentences ?? 0,
+  return {
+    kind: "review", threadId, app,
+    title: item?.title ?? deck?.title ?? "Sample review",
+    destination: destinationFor(app, deck?.recipient),
+    notes, taps: entry?.taps ?? 0, sentences: entry?.sentences ?? 0,
   };
-  sent = review;
-  if (app === "t3") {
-    window.setTimeout(() => {
-      if (sent !== review) return;
-      review.reply = sampleReply(review);
-      if (el.receipt.open) renderCard();
-      announce("The agent replied.");
-    }, 3_200);
-  }
 }
 
 async function sendReview(): Promise<void> {
   const threadId = state.deck?.threadId ?? state.pendingSend?.threadId;
-  if (!threadId || sendInFlight || state.sending) return;
+  if (!threadId || sendInFlight || state.sending || document.hidden) return;
+  const review = snapshotReview(threadId);
+  const deck = state.deck;
+  const isDecision = state.decisionSend;
+  const baseline = deck?.sourceMessageId;
   clearTimeout(saveTimer);
-  snapshotReview(threadId);
+  sendInFlight = true;
   state = markSending(state);
   render();
-  sendInFlight = true;
   try {
     const draft = draftFor(state, Date.now());
-    if (draft) await api.putReview(draft);
+    const saved = draft ? await api.putReview(draft) : null;
+    const confirmation = deck && draft && saved
+      ? confirmationFor(deck, draft, saved.revision, review.app === "gmail") : undefined;
+    if (deck && !confirmation) throw new Error("Review not confirmed");
     const result = await api.send(threadId);
-    if (!result.ok) {
-      state = sendFailed(state, "Send failed. Try again.", Date.now());
-      render();
-      return;
+    if (!result.ok) throw new Error("Sample send failed");
+    sent = review;
+    if (review.app === "t3" && result.delivered === "sample") {
+      const drafts = { ...state.drafts };
+      delete drafts[threadId];
+      state = openLive({ ...state, drafts, notes: [], decisionSend: false }, threadRow(threadId), "Sample: changes sent", baseline);
+      showToast();
+    } else {
+      state = showReceipt(state, !isDecision && review.app === "t3"
+        ? { ...result, receipt: { lines: [{ app: "t3", ok: true, text: "Sample review complete." }] } } : result, Date.now());
     }
-    completed.add(threadId);
-    state = showReceipt(state, result, Date.now());
-    render();
   } catch {
-    state = sendFailed(state, "Send failed. Try again.", Date.now());
-    render();
+    state = sendFailed(state, "Could not finish this sample. Try again.", Date.now());
   } finally {
     sendInFlight = false;
+    render();
+  }
+}
+
+async function sendThreadMessage(): Promise<void> {
+  const message = state.message;
+  const now = Date.now();
+  if (!message || sendInFlight || state.sending || document.hidden) return;
+  if (!allowMessageSend(state, now)) {
+    state = setFlash(cancelCountdown(state), "Nothing sent. Check the selected version.", now);
+    render();
+    return;
+  }
+  sendInFlight = true;
+  state = markSending(state);
+  render();
+  try {
+    const result = await api.message(message.threadId, message.input);
+    if (!result.ok || !result.mode) {
+      state = applyMessageFailure(state, result, Date.now());
+    } else {
+      const baseline = state.live?.baseline ?? state.live?.snapshot.latestMessageId ?? state.deck?.sourceMessageId;
+      state = openLive(state, threadRow(message.threadId), deliveryWords(result, message.input.intent), baseline);
+    }
+  } catch {
+    state = applyMessageFailure(state, { ok: false, threadId: message.threadId }, Date.now());
+  } finally {
+    sendInFlight = false;
+    render();
   }
 }
 
@@ -806,7 +1007,8 @@ function finishTask(): void {
 
 /* ---------------- hold menu ---------------- */
 
-const HIDDEN_MENU = new Set<number>([2, 4, 5, MENU.everyday, MENU.developer, MENU.mixed]);
+const HIDDEN_MENU = new Set<number>([2, MENU.everyday, MENU.developer, MENU.mixed]);
+const READER_MENU = new Set<number>([MENU.readDecide, MENU.readAuto, MENU.readOutline, MENU.readSource, MENU.readInbox]);
 
 function menuOpen(): boolean {
   return !el.holdMenu.hidden;
@@ -817,62 +1019,92 @@ function paintMenu(): void {
   menuEntries.forEach((entry, index) => {
     const button = document.createElement("button");
     button.type = "button";
-    button.role = "menuitem";
     const icon = MENU_ICON[entry.id];
     if (icon) button.append(iconNode(icon, 16));
     button.append(document.createTextNode(entry.label));
-    button.tabIndex = -1;
+    button.setAttribute("aria-current", String(index === menuIndex));
     button.classList.toggle("is-on", index === menuIndex);
     button.addEventListener("click", () => {
       closeMenu();
+      el.ring.focus({ preventScroll: true });
       void handleMenu(entry.id);
     });
     el.holdMenu.append(button);
   });
 }
 
-function openMenu(): void {
-  usedHold = true;
+let menuResume: ReadingSuspension | undefined;
+
+function openMenu(): boolean {
+  if (state.recordingStartedAt !== null || state.transcribing || state.pendingEdit || state.screen === "countdown") return false;
   const page = pageFor(state, Date.now());
-  menuEntries = page.menu.filter((item) => !HIDDEN_MENU.has(item.id));
-  if (menuEntries.length === 0) {
-    state = setFlash(state, "Nothing in the menu here", Date.now(), 2_000);
-    render();
-    return;
-  }
+  menuEntries = page.menu.filter(item => !HIDDEN_MENU.has(item.id) &&
+    item.id !== MENU.agree && (!state.reading || READER_MENU.has(item.id) || item.id >= MENU.readPoint));
+  if (!menuEntries.length) return false;
+  const pause = suspendReading(state, Date.now());
+  menuResume = pause.resume;
+  state = pause.state;
   menuIndex = 0;
   paintMenu();
   el.holdMenu.hidden = false;
-  announce(`Menu: ${menuEntries.map((entry) => entry.label).join(", ")}`);
+  el.holdMenu.querySelector("button")?.focus({ preventScroll: true });
+  render();
+  announce(`Menu: ${menuEntries.map(entry => entry.label).join(", ")}`);
+  return true;
 }
 
-function closeMenu(): void {
+function closeMenu(resume = false): void {
+  if (!menuOpen()) return;
   el.holdMenu.hidden = true;
+  if (resume) state = resumeReading(state, menuResume, Date.now());
+  menuResume = undefined;
 }
 
 function menuGesture(gesture: Gesture): void {
   if (gesture === "up" || gesture === "down") {
+    const focusInside = el.holdMenu.contains(document.activeElement);
     menuIndex = Math.max(0, Math.min(menuEntries.length - 1, menuIndex + (gesture === "down" ? 1 : -1)));
     paintMenu();
+    if (focusInside) el.holdMenu.querySelector<HTMLButtonElement>(".is-on")?.focus({ preventScroll: true });
     return;
   }
   if (gesture === "tap") {
     const entry = menuEntries[menuIndex];
     closeMenu();
+    el.ring.focus({ preventScroll: true });
     if (entry) void handleMenu(entry.id);
     return;
   }
-  closeMenu();
+  closeMenu(true);
+  el.ring.focus({ preventScroll: true });
+  render();
 }
 
 async function handleMenu(id: number): Promise<void> {
   const now = Date.now();
+  if (state.reading && (["reader", "outline", "source", "sentence", "decision"].includes(state.screen))) {
+    pausedBy = "";
+    if (id === MENU.readDecide) state = showDecisions(state);
+    else if (id === MENU.readOutline) state = showOutline(state);
+    else if (id === MENU.readSource) state = showSource(state);
+    else if (id === MENU.readAuto) state = toggleReading(state, now);
+    else if (id === MENU.readInbox) {
+      state = backToInbox(state);
+      await loadInbox(false);
+    } else if (id >= MENU.readPoint && id < MENU.readPoint + 100) state = reviewReadingPoint(state, id - MENU.readPoint);
+    render();
+    return;
+  }
   if (state.screen === "inbox") {
     const item = state.inbox[state.inboxFocus];
-    if (id === MENU.agree && item && item.attention !== "question" && item.kind !== "catch-up") {
-      tally(item.threadId);
-      state = startInboxCountdown(state, item, now);
+    if (id === MENU.reset) {
+      resetSession();
+      state = { ...setPersona(state, persona), legacyReview: false };
+      await api.resetSample();
+      await loadInbox(false);
       render();
+    } else if (id === MENU.refresh) {
+      await loadInbox(false);
     } else if (id === MENU.markSeen && item?.kind === "catch-up") {
       state = startMarkSeen(state, item);
       render();
@@ -882,7 +1114,7 @@ async function handleMenu(id: number): Promise<void> {
       state = beginTask(state, now);
       if (state.screen !== "task") return;
       render();
-      await startRecording();
+      await offerType();
     }
     return;
   }
@@ -895,6 +1127,9 @@ async function handleMenu(id: number): Promise<void> {
     return;
   }
   switch (id) {
+    case MENU.refresh:
+      await retryDeck();
+      break;
     case 1:
       if (state.screen === "countdown") state = cancelCountdown(state);
       else if (state.deck) state = startCountdown(state, now);
@@ -911,7 +1146,7 @@ async function handleMenu(id: number): Promise<void> {
       if (state.screen !== "review" || !state.deck || state.recordingStartedAt !== null) break;
       state = beginAsk(state, now);
       render();
-      await startRecording();
+      await offerType();
       break;
   }
 }
@@ -919,6 +1154,13 @@ async function handleMenu(id: number): Promise<void> {
 /* ---------------- persona, reset ---------------- */
 
 function resetSession(): void {
+  openEpoch++;
+  visibilityResume = undefined;
+  livePoll.setKey(null);
+  pausedBy = "";
+  ringController.reset();
+  clearTimeout(gestureTimer);
+  el.gestureFeedback.textContent = "";
   clearTimeout(clockTimer);
   clearTimeout(saveTimer);
   clearTimeout(resultTimer);
@@ -930,10 +1172,8 @@ function resetSession(): void {
   hideToast();
   if (el.receipt.open) el.receipt.close();
   tallies.clear();
-  completed.clear();
   taskTally = { taps: 0, sentences: 0 };
   sent = null;
-  usedHold = false;
   lastSwipeAt = Number.NEGATIVE_INFINITY;
   lastDoubleAt = 0;
   lastSpoken = "";
@@ -944,7 +1184,7 @@ async function choosePersona(next: SamplePersona): Promise<void> {
   persona = next;
   resetSession();
   api = new WebApi(next);
-  state = { ...setPersona(state, next), worn: true, workspace: "sample" };
+  state = { ...setPersona(state, next), worn: state.worn, workspace: "sample", legacyReview: false };
   for (const button of el.persona.querySelectorAll<HTMLButtonElement>("button")) {
     button.setAttribute("aria-pressed", String(button.dataset.persona === next));
   }
@@ -966,10 +1206,14 @@ function renderCard(): void {
 }
 
 function openReceipt(): void {
-  if (!sent) return;
+  if (!sent || el.receipt.open || state.screen === "countdown" || state.sending) return;
+  const paused = suspendReading(state, Date.now());
+  state = paused.state;
+  receiptResume = paused.resume;
   renderCard();
-  if (!el.receipt.open) el.receipt.showModal();
+  el.receipt.showModal();
   el.receiptClose.focus();
+  render();
 }
 
 /* ---------------- hero + through the glasses ---------------- */
@@ -996,7 +1240,7 @@ function markReady(): void {
 
 function loadHero(): void {
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (!heroPossible || reduced || lowPower() || !webglAvailable()) {
+  if (reduced || lowPower() || !webglAvailable()) {
     sceneSettled = true;
     markReady();
     return;
@@ -1047,7 +1291,7 @@ async function putOn(): Promise<void> {
   hideToast();
   closeMenu();
   guideOn = true;
-  const fly = hero?.flyIn();
+  const fly = matchMedia("(prefers-reduced-motion: reduce)").matches ? undefined : hero?.flyIn();
   if (fly) {
     await Promise.race([fly.catch(() => undefined), sleep(1_150)]);
     flewIn = true;
@@ -1066,16 +1310,23 @@ async function putOn(): Promise<void> {
 
 async function takeOff(): Promise<void> {
   if (!povOpen) return;
+  if (sendInFlight) return;
+  openEpoch++;
   recordToken++;
   recorder.cancel();
   transcribing = false;
-  if (state.screen === "countdown") state = cancelCountdown(state);
+  state = backToInbox(state);
+  visibilityResume = undefined;
+  pausedBy = "";
+  ringController.reset();
+  clearTimeout(gestureTimer);
+  el.gestureFeedback.textContent = "";
   closeType();
   closeMenu();
   hideToast();
   if (el.receipt.open) el.receipt.close();
-  await applyWear(false);
   povOpen = false;
+  await applyWear(false);
   el.pov.hidden = true;
   el.pov.setAttribute("aria-hidden", "true");
   document.body.classList.remove("is-pov");
@@ -1090,9 +1341,31 @@ async function takeOff(): Promise<void> {
 
 /* ---------------- setup ---------------- */
 
-new RingController(el.ring, (gesture) => {
-  void handleGesture(gesture);
-});
+function captureRingTap(): () => void {
+  // A pointer tap waits briefly to distinguish it from a double-tap. Do
+  // not aim the first tap at the *next* page (or action) during that wait.
+  const before = state;
+  const session = openEpoch;
+  const menu = menuOpen();
+  return () => {
+    if (openEpoch !== session || menuOpen() !== menu || state.deck !== before.deck ||
+      state.live?.snapshot.runId !== before.live?.snapshot.runId || state.live?.reply !== before.live?.reply) return;
+    if (before.screen === "reader" && before.reading?.reader.playing && state.reading &&
+      ((state.screen === "reader" && state.reading.reader.playing) || (state.screen === "decision" && state.reading.reader.atEnd)) &&
+      before.reading.reader.document === state.reading.reader.document) {
+      state = { ...state, screen: "reader", reading: { ...state.reading, reader: before.reading.reader } };
+    } else if (state.screen !== before.screen || state.inboxFocus !== before.inboxFocus ||
+      state.decisionFocus !== before.decisionFocus || state.reading?.selected !== before.reading?.selected) return;
+    void handleGesture("tap");
+  };
+}
+
+const ringController = new RingController(
+  el.ring, gesture => void handleGesture(gesture), () => state.screen === "countdown", captureRingTap,
+);
+for (const button of el.pov.querySelectorAll<HTMLButtonElement>("[data-ring]")) {
+  button.addEventListener("click", () => void handleGesture(button.dataset.ring as Gesture));
+}
 
 el.wear.addEventListener("click", () => void putOn());
 el.takeOff.addEventListener("click", () => void takeOff());
@@ -1103,7 +1376,6 @@ el.skipGuide.addEventListener("click", () => {
 });
 for (const button of el.persona.querySelectorAll<HTMLButtonElement>("button")) {
   button.addEventListener("click", () => {
-    el.ring.focus({ preventScroll: true });
     void choosePersona(button.dataset.persona as SamplePersona);
   });
 }
@@ -1114,18 +1386,20 @@ for (const trigger of document.querySelectorAll<HTMLElement>("[data-try]")) {
     await putOn();
   });
 }
-el.typeToggle.addEventListener("click", () => void openType(typeContext() ?? "note"));
+el.typeToggle.addEventListener("click", () => {
+  const purpose = typeContext();
+  if (purpose) void openType(purpose);
+});
+el.typeCancel.addEventListener("click", cancelType);
+el.voiceToggle.addEventListener("click", () => void startRecording());
+el.decideNow.addEventListener("click", () => {
+  state = showDecisions(state);
+  el.ring.focus({ preventScroll: true });
+  render();
+});
 el.typeForm.addEventListener("submit", (event) => {
   event.preventDefault();
   void submitTyped(el.typeInput.value);
-});
-el.typeInput.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") {
-    event.preventDefault();
-    event.stopPropagation();
-    closeType();
-    el.ring.focus();
-  }
 });
 el.toastClose.addEventListener("click", () => {
   hideToast();
@@ -1135,7 +1409,12 @@ el.seeReceipt.addEventListener("click", openReceipt);
 el.receiptClose.addEventListener("click", () => el.receipt.close());
 el.receipt.addEventListener("close", () => {
   // Back to the ring, so Enter and the arrow keys keep driving the glasses.
-  if (povOpen) el.ring.focus({ preventScroll: true });
+  state = resumeReading(state, receiptResume, Date.now());
+  receiptResume = undefined;
+  if (povOpen) {
+    el.ring.focus({ preventScroll: true });
+    render();
+  }
 });
 
 function playFilm(): void {
@@ -1161,19 +1440,24 @@ el.watch.addEventListener("click", (event) => {
   window.setTimeout(playFilm, 450);
 });
 
-window.addEventListener("pointerdown", () => recorder.prime(), { once: true, capture: true });
-window.addEventListener("keydown", () => recorder.prime(), { once: true, capture: true });
-
 document.addEventListener("click", (event) => {
   if (!menuOpen()) return;
   const target = event.target as Node;
-  if (el.holdMenu.contains(target) || el.ring.contains(target)) return;
-  closeMenu();
+  if (el.holdMenu.contains(target) || el.ring.closest(".ring-area")?.contains(target)) return;
+  closeMenu(true);
+  render();
 });
 
 window.addEventListener("keydown", (event) => {
-  if (!povOpen || el.receipt.open || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (!povOpen || el.receipt.open || event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
   const target = event.target as HTMLElement | null;
+  if (!el.typeForm.hidden) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancelType();
+    }
+    return;
+  }
   if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
   // Enter belongs to a focused button or link; the other ring keys work from anywhere.
   if (event.key === "Enter" && target?.closest("button, a") && !target.closest("#ring")) return;
@@ -1184,7 +1468,7 @@ window.addEventListener("keydown", (event) => {
     // e agrees, c starts a task, / asks: the same entries the hold menu offers, only when this screen has them.
     const id = { agree: MENU.agree, ask: MENU.ask, newTask: MENU.newTask, refresh: MENU.refresh }[mapped.shortcut];
     const offered = pageFor(state, Date.now()).menu.filter((entry) => !HIDDEN_MENU.has(entry.id));
-    if (offered.some((entry) => entry.id === id)) void handleMenu(id);
+    if (id !== MENU.agree && offered.some((entry) => entry.id === id)) void handleMenu(id);
     return;
   }
   void handleGesture(mapped.gesture);
@@ -1211,10 +1495,27 @@ window.addEventListener("resize", () => {
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState !== "hidden" || state.recordingStartedAt === null) return;
-  recordToken++;
-  recorder.cancel();
-  state = recordingFailed(state, "Recording stopped", Date.now());
+  if (!povOpen) return;
+  if (document.hidden) {
+    if (state.screen === "countdown" && !state.sending) {
+      state = setFlash(cancelCountdown(state), "Tab was hidden. Nothing was sent.", Date.now(), 5_000);
+    }
+    const suspended = suspendReading(state, Date.now());
+    state = suspended.state;
+    visibilityResume = suspended.resume;
+    if (visibilityResume) pausedBy = "Reading paused while the tab is hidden.";
+    if (state.recordingStartedAt !== null || transcribing || state.transcribing) {
+      recordToken++;
+      recorder.cancel();
+      micReady = false;
+      transcribing = false;
+      state = recordingFailed({ ...state, transcribing: false }, "Recording stopped when you left the tab.", Date.now());
+    }
+  } else {
+    state = resumeReading(state, visibilityResume, Date.now());
+    visibilityResume = undefined;
+    pausedBy = "";
+  }
   render();
 });
 

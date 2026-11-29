@@ -2,6 +2,7 @@
 // response body into an error: Mail bodies and Notion pages are private. Only
 // the HTTP status and a short machine-readable error code are surfaced.
 
+import { HttpError } from '../core/errors.js';
 import { ConnectorError } from './types.js';
 
 export type FetchLike = typeof fetch;
@@ -38,7 +39,7 @@ export interface JsonRequest {
 
 /**
  * Perform one JSON request. Returns the parsed body (or null for an empty
- * successful response). Throws ConnectorError on network/HTTP/parse failures.
+ * successful read). Ambiguous writes throw send_unconfirmed, never retry.
  */
 export async function requestJson(
   fetchImpl: FetchLike,
@@ -52,15 +53,22 @@ export async function requestJson(
     body = JSON.stringify(request.body);
   }
 
+  const method = request.method ?? (body === undefined ? 'GET' : 'POST');
+  const isRead = /^(GET|HEAD)$/i.test(method);
+  const endpoint = request.label === 'gmail' ? 'Gmail' : 'the app';
+  const unconfirmed = () => new HttpError(502, `Send unconfirmed. Check ${endpoint}.`, 'send_unconfirmed');
   let response: Response;
   try {
     response = await fetchImpl(url, {
-      method: request.method ?? (body === undefined ? 'GET' : 'POST'),
+      method,
+      // Fetch can replay the original method and body on a 307/308 redirect.
+      ...(!isRead ? { redirect: 'error' as const } : {}),
       headers,
       body,
       signal: AbortSignal.timeout(request.timeoutMs ?? 20_000),
     });
   } catch (error) {
+    if (!isRead) throw unconfirmed();
     const name = error instanceof Error ? error.name : 'network error';
     throw new ConnectorError(
       request.label,
@@ -73,6 +81,7 @@ export async function requestJson(
   try {
     text = await response.text();
   } catch (error) {
+    if (!isRead) throw unconfirmed();
     throw new ConnectorError(request.label, `${request.label} reply could not be read`, {
       status: response.status,
       cause: error,
@@ -80,6 +89,8 @@ export async function requestJson(
   }
 
   if (!response.ok) {
+    // This shared wrapper has no provider-specific proof of a refused write.
+    if (!isRead) throw unconfirmed();
     const code = safeErrorCode(text);
     throw new ConnectorError(
       request.label,
@@ -88,10 +99,14 @@ export async function requestJson(
     );
   }
 
-  if (text.trim() === '') return null;
+  if (text.trim() === '') {
+    if (!isRead) throw unconfirmed();
+    return null;
+  }
   try {
     return JSON.parse(text) as unknown;
   } catch (error) {
+    if (!isRead) throw unconfirmed();
     throw new ConnectorError(request.label, `${request.label} returned a non-JSON reply`, {
       status: response.status,
       cause: error,

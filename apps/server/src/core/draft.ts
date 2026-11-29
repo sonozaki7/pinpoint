@@ -1,5 +1,7 @@
 import type { Deck, Point, ReviewDraft } from '../../../../shared/contract.js';
 import { makeGlance, oneLine } from './text.js';
+import { HttpError } from './errors.js';
+import { isFreeSentence, requireSentence, validateSentenceDraft } from './sentences.js';
 
 /**
  * Gmail-draft review: one point per sentence, no model.
@@ -68,6 +70,9 @@ export interface AppliedDraftEdits {
  * `after === ''` deletes the sentence (Notion of the note is kept in the review).
  */
 export function applyDraftEdits(body: string, deck: Deck, draft: ReviewDraft): AppliedDraftEdits {
+  if (draft.notes.some((note) => isFreeSentence(note.pointId))) {
+    return applyExactEdits(body, deck, draft);
+  }
   const byId = new Map(deck.points.map((point) => [point.id, point]));
   const notes = draft.notes
     .filter((note) => byId.has(note.pointId) && note.after !== undefined)
@@ -95,6 +100,40 @@ export function applyDraftEdits(body: string, deck: Deck, draft: ReviewDraft): A
     applied += 1;
   }
   return { text, applied, deleted };
+}
+
+/** Resolve every replacement in the original body, then apply from right to left. */
+function applyExactEdits(body: string, deck: Deck, draft: ReviewDraft): AppliedDraftEdits {
+  validateSentenceDraft(draft, { sourceMessageId: deck.sourceMessageId, text: body });
+  const spans = sentenceSpans(body);
+  const edits: { start: number; end: number; replacement: string }[] = [];
+  for (const note of draft.notes) {
+    if (isFreeSentence(note.pointId)) {
+      if (note.after === undefined) throw new HttpError(409, 'Apply the sentence edit first.', 'changed');
+      edits.push({ ...requireSentence(body, note), replacement: note.after });
+    } else if (note.after !== undefined) {
+      const point = deck.points.find((candidate) => candidate.id === note.pointId && candidate.kind === 'draft');
+      if (!point) continue;
+      // Gmail point indexes come from sentenceSpans, not the first match of the quote.
+      const span = spans[point.index - 1];
+      if (!span || span.text !== point.quote) {
+        throw new HttpError(409, 'Draft changed. Open it again.', 'changed');
+      }
+      edits.push({ ...span, replacement: note.after });
+    }
+  }
+  edits.sort((a, b) => b.start - a.start);
+  let boundary = body.length;
+  let text = body;
+  let deleted = 0;
+  for (const edit of edits) {
+    if (edit.end > boundary) throw new HttpError(409, 'Two sentence edits overlap.', 'changed');
+    boundary = edit.start;
+    if (!edit.replacement) deleted += 1;
+    // For a free sentence, even a deletion changes only its selected bytes.
+    text = text.slice(0, edit.start) + edit.replacement + text.slice(edit.end);
+  }
+  return { text, applied: edits.length, deleted };
 }
 
 /** First name for a receipt: "Priya Shah" -> "Priya", "priya@acme.com" -> "Priya". */

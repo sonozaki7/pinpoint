@@ -1,3 +1,5 @@
+import { SAMPLE_AGENT_OUTPUT, SAMPLE_AGENT_REPLY, SAMPLE_THREAD_ID, SAMPLE_THREAD_NOTE, SAMPLE_THREAD_PROGRESS, SAMPLE_THREAD_STEER, SAMPLE_THREAD_STEERED, SAMPLE_THREAD_TITLE, SAMPLE_WORKING_ID, SAMPLE_WORKING_TITLE } from "./thread-sample";
+import type { ThreadLive, ThreadMessageInput, ThreadMessageResult } from "../../../shared/contract";
 import { WORKDAY_FIXTURES, WORKDAY_NOTES, WORKDAY_QUESTIONS, WORKDAY_RESULTS } from "../../../shared/workday-demo";
 import type {
   AgentStatus, AppId, AskResult, Deck, EditResult, Health, InboxItem, Note, PreviewResult, Receipt,
@@ -77,7 +79,7 @@ export function createLaunchPostDeck(): Deck {
 }
 
 export function createDraftPriyaDeck(): Deck {
-  return withEvidence(structuredClone((draftPriyaJson as unknown as Fixture).deck));
+  return { ...withEvidence(structuredClone((draftPriyaJson as unknown as Fixture).deck)), recipient: "you" };
 }
 
 export function createSaturdayPlanDeck(): Deck {
@@ -218,7 +220,7 @@ export function composeReview(deck: Deck, notes: readonly Note[]): PreviewResult
   const byId = new Map(deck.points.map((point) => [point.id, point]));
   const line = (mark: string, note: Note, value: string) => {
     const point = byId.get(note.pointId);
-    if (!point) return "";
+    if (!point) return note.quote ? `${mark} "${cutQuote(note.quote)}" → ${value}` : "";
     return `${mark} ${point.index}. "${cutQuote(point.quote)}" → ${value}`;
   };
   const lines = [`Review from G2 (Pinpoint) — ${deck.points.length} points`];
@@ -262,22 +264,100 @@ export class MockPinpointApi implements PinpointApi {
   private readonly extended: boolean;
   private readonly sample: boolean;
   private readonly workday: boolean;
+  private readonly threadFlow: boolean;
+  private runs = new Map<string, { id: string; started: number; finish: number; steered: boolean }>();
+  private nextRun = 0;
   private persona: SamplePersona;
   private doneToday: number;
   private tasks = 0;
+  private revision = 0;
 
   /**
    * `extended` is the ?mock=1 showcase: the mixed story with a status line and "Since you looked".
    * `sample` also reports the cloud sample workspace, so the sample-only menu entries show.
    */
-  constructor(options: { extended?: boolean; persona?: SamplePersona; sample?: boolean; workday?: boolean } = {}) {
+  constructor(options: { extended?: boolean; persona?: SamplePersona; sample?: boolean; workday?: boolean; threadFlow?: boolean } = {}) {
     this.workday = options.workday ?? false;
+    this.threadFlow = options.threadFlow ?? false;
     this.extended = options.extended ?? false;
     this.sample = options.sample ?? false;
     this.persona = options.persona ?? DEFAULT_PERSONA;
     this.doneToday = PERSONA_STATUS[this.persona].doneToday;
     this.inboxItems = this.freshInbox();
     this.decks = this.freshDecks();
+    this.initThreadFlow();
+  }
+
+  private initThreadFlow() {
+    this.runs.clear();
+    if (!this.threadFlow) return;
+    const now = Date.now();
+    const updatedAt = new Date(now).toISOString();
+    for (const [threadId, title] of [[SAMPLE_THREAD_ID, SAMPLE_THREAD_TITLE], [SAMPLE_WORKING_ID, SAMPLE_WORKING_TITLE]] as const) {
+      this.inboxItems.unshift({ threadId, title, project: "Pilot", app: "t3", attention: "plan", summary: "Sample · plan",
+        updatedAt, deckReady: true, pointCount: 1, draftNotes: 0 });
+      const quote = SAMPLE_AGENT_OUTPUT.includes("Add a focused check that fails")
+        ? "Keep the network permission description and microphone permission unchanged."
+        : "Keep the old checkpoint until the retry succeeds.";
+      this.decks.set(threadId, { threadId, title, sourceMessageId: `${threadId}-proposal`, sourceVersion: `${threadId}-proposal-v1`, createdAt: updatedAt,
+        attention: "plan", headline: "Make import retries safe", splitter: "fixture", sourceText: SAMPLE_AGENT_OUTPUT,
+        points: [{ id: "p1", index: 1, kind: "risk", quote, glance: "Keep old checkpoint", flag: "avoid data loss" }] });
+    }
+    this.startRun(SAMPLE_WORKING_ID, now - 120_000, now + 180_000);
+  }
+
+  private startRun(threadId: string, started: number, finish: number) {
+    const id = `sample-run-${++this.nextRun}`;
+    this.runs.set(threadId, { id, started, finish, steered: false });
+    const item = this.inboxItems.find(row => row.threadId === threadId);
+    if (item) Object.assign(item, { kind: "working", runId: id, startedAt: new Date(started).toISOString(), summary: "Codex · working" });
+    this.resolved.delete(threadId);
+  }
+
+  private finishReadyRuns(now: number) {
+    for (const [threadId, run] of this.runs) {
+      if (now < run.finish) continue;
+      this.runs.delete(threadId);
+      const deck = this.decks.get(threadId);
+      if (!deck) continue;
+      const updatedAt = new Date(now).toISOString();
+      this.decks.set(threadId, { ...deck, attention: "report", sourceMessageId: `${run.id}-reply`, sourceVersion: `${run.id}-reply-v1`, sourceText: SAMPLE_AGENT_REPLY,
+        headline: "Sample results", createdAt: updatedAt, points: [] });
+      const item = this.inboxItems.find(row => row.threadId === threadId);
+      if (item) Object.assign(item, { kind: "review", attention: "report", summary: "Sample · new reply",
+        runId: undefined, startedAt: undefined, updatedAt });
+    }
+  }
+
+  async live(threadId: string): Promise<ThreadLive> {
+    const now = Date.now();
+    this.finishReadyRuns(now);
+    const deck = this.decks.get(threadId);
+    if (!deck) throw new Error("Sample thread not found");
+    const run = this.runs.get(threadId);
+    const progress = run ? (run.steered ? SAMPLE_THREAD_STEERED : SAMPLE_THREAD_PROGRESS) : [];
+    return { threadId, title: deck.title, state: run ? "working" : "idle", runId: run?.id,
+      startedAt: run ? new Date(run.started).toISOString() : undefined, progress,
+      latestMessageId: deck.sourceMessageId, updatedAt: new Date(now).toISOString() };
+  }
+
+  async message(threadId: string, input: ThreadMessageInput): Promise<ThreadMessageResult> {
+    const snapshot = await this.live(threadId);
+    const result = { ok: true as const, threadId, delivered: "sample" as const };
+    if (input.intent === "approve" && (input.expectedMessageId !== snapshot.latestMessageId ||
+      input.expectedSourceVersion !== this.decks.get(threadId)?.sourceVersion)) {
+      return { ok: false, threadId, code: "changed", error: "New output. Read it first." };
+    }
+    if (input.intent === "steer") {
+      const run = this.runs.get(threadId);
+      if (!run || run.id !== input.expectedRunId) return { ok: false, threadId, code: "run_finished", error: "Run finished" };
+      run.steered = true;
+      run.finish = Date.now() + 9_000;
+      return { ...result, mode: "steered" };
+    }
+    if (snapshot.state === "working") return { ...result, mode: "queued" };
+    this.startRun(threadId, Date.now(), Date.now() + 40_000);
+    return { ...result, mode: "started" };
   }
 
   private freshInbox(): InboxItem[] {
@@ -286,20 +366,21 @@ export class MockPinpointApi implements PinpointApi {
 
   private freshDecks(): Map<string, Deck> {
     return new Map(
-      (this.workday ? WORKDAY_FIXTURES.map(f=>({...f.deck,sourceText:f.source.text})) : this.extended ? createPersonaDecks(this.persona) : createDemoDecks()).map((deck) => [deck.threadId, {...deck, sourceText: fixtureFor(deck.threadId, this.persona)?.source.text}]),
+      (this.workday ? WORKDAY_FIXTURES.map(f=>({...f.deck,sourceText:f.source.text})) : this.extended ? createPersonaDecks(this.persona) : createDemoDecks()).map((deck) => [deck.threadId, {...deck, ...(deck.threadId === "draft-priya" ? { recipient: "you" } : {}), sourceText: fixtureFor(deck.threadId, this.persona)?.source.text, sourceVersion: `sample:${deck.sourceMessageId}`}]),
     );
   }
 
   /** The glance line: what needs you now, what is running, what finished today. */
   private status(items: readonly InboxItem[]): AgentStatus {
     return {
-      needYou: items.filter((item) => item.kind !== "catch-up").length,
-      working: PERSONA_STATUS[this.persona].working,
+      needYou: items.filter((item) => item.kind !== "catch-up" && item.kind !== "working").length,
+      working: this.threadFlow ? this.runs.size : PERSONA_STATUS[this.persona].working,
       doneToday: this.doneToday,
     };
   }
 
   inbox(): Promise<{ items: InboxItem[]; updatedAt: string; status?: AgentStatus }> {
+    this.finishReadyRuns(Date.now());
     const items = sortInbox(this.inboxItems
       .filter((item) => !this.resolved.has(item.threadId))
       .map((item) => ({ ...item, draftNotes: this.drafts.get(item.threadId)?.notes.length ?? 0 })));
@@ -326,6 +407,7 @@ export class MockPinpointApi implements PinpointApi {
     this.persona = persona;
     this.inboxItems = this.freshInbox();
     this.decks = this.freshDecks();
+    this.initThreadFlow();
     this.drafts.clear();
     this.resolved.clear();
     this.doneToday = PERSONA_STATUS[this.persona].doneToday;
@@ -353,13 +435,22 @@ export class MockPinpointApi implements PinpointApi {
   }
 
   deck(threadId: string): Promise<Deck> {
+    this.finishReadyRuns(Date.now());
     const deck = this.decks.get(threadId);
     return deck ? Promise.resolve(structuredClone(deck)) : Promise.reject(new Error(`Unknown deck: ${threadId}`));
   }
 
+  async getReview(threadId: string): Promise<ReviewDraft> {
+    const saved = this.drafts.get(threadId);
+    if (saved) return structuredClone(saved);
+    const deck = await this.deck(threadId);
+    return { threadId, sourceMessageId: deck.sourceMessageId, sourceVersion: deck.sourceVersion, notes: [], seen: [], updatedAt: deck.createdAt };
+  }
+
   putReview(draft: ReviewDraft): Promise<ReviewDraft> {
-    this.drafts.set(draft.threadId, structuredClone(draft));
-    return Promise.resolve(draft);
+    const saved = { ...structuredClone(draft), revision: `sample-revision-${++this.revision}` };
+    this.drafts.set(draft.threadId, saved);
+    return Promise.resolve(structuredClone(saved));
   }
 
   preview(threadId: string, draft?: ReviewDraft): Promise<PreviewResult> {
@@ -369,17 +460,27 @@ export class MockPinpointApi implements PinpointApi {
     return Promise.resolve(composeReview(deck, notes));
   }
 
-  edit(threadId: string, pointId: string, text: string): Promise<EditResult> {
+  edit(threadId: string, pointId: string, text: string, anchor?: { quote?: string; sourceMessageId: string; sourceVersion?: string }): Promise<EditResult> {
     const deck = this.decks.get(threadId);
     const point = deck?.points.find((entry) => entry.id === pointId);
-    if (!point || point.kind !== "draft") {
+    const span = /^s:(\d+)-(\d+)$/.exec(pointId);
+    const quote = point?.kind === "draft" ? point.quote :
+      anchor && span && anchor.sourceMessageId === deck?.sourceMessageId && deck.sourceText?.slice(Number(span[1]), Number(span[2])) === anchor.quote
+        ? anchor.quote : undefined;
+    if (!quote) {
       return Promise.resolve({ ok: false, pointId, before: "", error: EDIT_FAILED });
     }
-    const result = editDraftSentence(point.quote, text);
-    return Promise.resolve({
+    const result = editDraftSentence(quote, text);
+    const draft = this.drafts.get(threadId);
+    const revision = result.ok ? `sample-revision-${++this.revision}` : undefined;
+    if (draft && result.ok) {
+      this.drafts.set(threadId, { ...draft, revision, notes: draft.notes.map(note =>
+        note.pointId === pointId ? { ...note, after: result.after ?? "" } : note) });
+    }
+    return Promise.resolve({ revision,
       ok: result.ok,
       pointId,
-      before: point.quote,
+      before: quote,
       ...(result.after !== undefined ? { after: result.after } : {}),
       ...(result.method ? { method: result.method } : {}),
       ...(result.error ? { error: result.error } : {}),
@@ -407,6 +508,12 @@ export class MockPinpointApi implements PinpointApi {
     const app = item?.app ?? "t3";
     this.resolved.add(threadId);
     const workdayDraft = this.workday ? this.drafts.get(threadId) : undefined;
+    if (this.threadFlow && app === "t3" && this.drafts.get(threadId)?.notes.length) {
+      const now = Date.now();
+      this.drafts.delete(threadId);
+      this.startRun(threadId, now, now + 40_000);
+      return Promise.resolve({ ok: true, delivered: "sample" });
+    }
     this.drafts.delete(threadId);
     if (item?.kind === "catch-up") {
       return Promise.resolve({
@@ -443,15 +550,18 @@ export class MockPinpointApi implements PinpointApi {
   voice(
     _pcm?: Uint8Array,
     context?: { threadId: string; pointId?: string },
-    purpose: "note" | "ask" | "task" = "note",
+    purpose: "note" | "ask" | "task" | "reply" | "steer" = "note",
   ): Promise<{ text: string; verdict?: "object" | "note" }> {
     // The demo has no microphone, so each purpose has one believable thing to say.
+    if (purpose === "steer") return Promise.resolve({ text: SAMPLE_THREAD_STEER });
+    if (purpose === "reply") return Promise.resolve({ text: "What happens if the retry stops halfway through?" });
     if (purpose === "task") return Promise.resolve({ text: MOCK_TASK_REQUEST });
     if (purpose === "ask") {
       return Promise.resolve({
         text: (context ? WORKDAY_QUESTIONS[context.threadId] ?? MOCK_QUESTIONS[context.threadId] : undefined) ?? "What is this about?",
       });
     }
+    if (context?.pointId && context.threadId === SAMPLE_THREAD_ID) return Promise.resolve({ text: SAMPLE_THREAD_NOTE });
     if (context?.pointId) {
       const known = [...TRANSCRIPTS, ...WORKDAY_NOTES].find((entry) =>
         entry.threadId === context.threadId && entry.pointId === context.pointId);
@@ -467,6 +577,7 @@ export class MockPinpointApi implements PinpointApi {
   resetSample(): Promise<void> {
     this.inboxItems = this.freshInbox();
     this.decks = this.freshDecks();
+    this.initThreadFlow();
     this.drafts.clear();
     this.resolved.clear();
     this.doneToday = PERSONA_STATUS[this.persona].doneToday;

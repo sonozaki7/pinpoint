@@ -614,35 +614,39 @@ describe('live transport behaviour', () => {
     expect(sleeps).toEqual([1000]);
   });
 
-  it('retries a dropped connection instead of losing the message', async () => {
+  it.each([
+    ['dropped connection', async () => { throw new TypeError('reply lost'); }],
+    ['malformed reply', async () => new Response('not a confirmation')],
+    ['5xx with a retry-looking payload', async () =>
+      jsonResponse({ok:false,error_code:429,description:'Do not trust this',parameters:{retry_after:1}},503)],
+    ['unverifiable 429', async () => new Response('rate limited',{status:429})],
+  ] as const)('never retries a Telegram message after %s', async (_name, failure) => {
     const dataDir = await tempDataDir();
-    const sleeps: number[] = [];
     let attempts = 0;
-    const fetchImpl = (async () => {
-      attempts += 1;
-      if (attempts === 1) throw new TypeError('fetch failed');
-      return jsonResponse({ ok: true, result: { message_id: 777 } });
-    }) as unknown as typeof fetch;
-
     const transport = new TelegramTransport({
-      token: 'not-a-real-token',
-      dryRun: false,
-      logPath: join(dataDir, 'unused.log'),
-      allocateId: async () => 1,
-      fetchImpl,
-      sleep: async (ms) => {
-        sleeps.push(ms);
-      },
-      minIntervalMs: 0,
+      token:'fixture-only',dryRun:false,logPath:join(dataDir,'unused.log'),allocateId:async () => 1,
+      fetchImpl:async () => { attempts += 1; return failure(); },
+      sleep:async () => undefined,minIntervalMs:0,
     });
+    await expect(transport.call('sendMessage',{text:'Fixture'})).rejects.toMatchObject({
+      outcomeCode:'send_unconfirmed',message:'Send unconfirmed. Check Telegram.',
+    });
+    expect(attempts).toBe(1);
+  });
 
-    const result = await transport.call<{ message_id: number }>('sendMessage', {
-      chat_id: '-1001234567890',
-      text: 'hello',
+  it('still retries a dropped connection for an explicit read', async () => {
+    const dataDir = await tempDataDir();
+    let attempts = 0;
+    const transport = new TelegramTransport({
+      token:'fixture-only',dryRun:false,logPath:join(dataDir,'unused.log'),allocateId:async () => 1,
+      fetchImpl:async () => {
+        if (++attempts===1) throw new TypeError('Read request lost');
+        return jsonResponse({ok:true,result:{is_forum:true}});
+      },
+      sleep:async () => undefined,minIntervalMs:0,
     });
-    expect(result.message_id).toBe(777);
+    await expect(transport.call('getChat')).resolves.toEqual({is_forum:true});
     expect(attempts).toBe(2);
-    expect(sleeps).toEqual([1000]);
   });
 
   it('throws a typed error when 429 retries run out', async () => {

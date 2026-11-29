@@ -17,7 +17,7 @@ content.
    ```
 
    The first run creates `.data/desk.json` with a random desk secret in a
-   mode-600 file, starts the normal Pinpoint server (live mode by default), and
+   mode-600 file, starts the Pinpoint desk (live mode by default), and
    prints a pairing code such as `K7Q4-2MXP`. The code is valid for ten minutes
    and works once.
 
@@ -50,9 +50,10 @@ phone ──HTTPS──▶ Pinpoint Cloud ──WSS (desk dials out)──▶ de
 | Phone | device UUID and desk token in Even SDK storage + localStorage | until Disconnect or app storage is cleared |
 | Cloud request bodies | only inside one in-flight relay promise | milliseconds; never logged or written |
 
-The cloud never parses or keeps an inbox, deck, note, draft, email or audio
-body. It logs only the route template, HTTP status, duration and an 8-character
-device hash — no query strings, bodies or full credentials.
+The cloud does not keep inbox, deck, note, draft, email or audio bodies. For an
+older desk it briefly checks incoming edits and saved review notes for an
+unsupported sentence selection. It logs only the route template, HTTP status,
+duration and a short device hash — no query strings, bodies or full credentials.
 
 ## Security model
 
@@ -75,11 +76,21 @@ device hash — no query strings, bodies or full credentials.
   stored by the cloud as SHA-256, and bound to both the device UUID and the
   desk. Pairing the same device again replaces its old token. A token used with
   a different device UUID is ignored and the device sees the sample workspace.
-- **Relay limits.** Only `/api/*` paths are forwarded, so the cloud cannot ask
-  the desk for arbitrary URLs or files. Request and response bodies are capped
-  at 2 MB each way, the desk answer times out after 65 s, and the desk offloads
-  unknown routes to its normal 404 handler. The cloud strips the device token
-  before relaying: the desk sees the request as if it came from its own app.
+- **Relay limits.** The cloud and desk allow only specific method-and-path
+  combinations. A browser preflight (the check before a cross-site request)
+  is answered by the cloud only;
+  `HEAD` never reaches a desk. Request and response bodies are capped at 2 MB
+  and a desk reply times out after 65 seconds. Invalid tokens never relay or
+  spend a paired device's request budget.
+- **Direct access.** The desk listens on `127.0.0.1` by default. In live mode
+  even local HTTP clients need a separate bearer token for reads and writes.
+  A phone pairs through the cloud, not the local listener. The relay calls the
+  app inside the desk process; no incoming HTTP header selects that path.
+- **Older desks.** A desk announces its supported features on each connection.
+  If it does not support a free-sentence review, thread message or Live view,
+  the cloud rejects that action with **Update Pinpoint on your computer**.
+  Ordinary reviews still work; if there is saved sentence feedback, the whole
+  review is held rather than sending it without the feedback.
 - **Offline behaviour.** If the desk is not connected, relayed requests return
   HTTP 503 `Your desk is offline. Start Pinpoint on your computer.` The pairing
   is kept, so a reconnect starts working again without re-pairing.
@@ -106,7 +117,7 @@ device hash — no query strings, bodies or full credentials.
   shoulder-surfed code should be treated as compromised: ask for a new one, or
   unpair-all after pairing.
 - **The desk trusts the cloud connection.** A valid desk secret can send API
-  requests to the desk's local app. The relay client only accepts `/api/` paths
+  requests to the desk's local app. The relay client only accepts listed API methods and paths
   and caps bodies, so the blast radius is the same API the local glasses use,
   not the shell or the filesystem. Keep the secret file private (mode 600).
 - **DoS surface.** The cloud caps live desks at 5,000 and pairing codes/tokens
@@ -120,7 +131,7 @@ device hash — no query strings, bodies or full credentials.
 Run these in `apps/server`:
 
 ```bash
-npm run desk                 # normal live server + relay; prints a code
+npm run desk                 # live desk + outbound relay; prints a code
 npm run desk -- --pair       # ask the running desk for a fresh code
 npm run desk -- --unpair-all # revoke every device paired to this desk
 ```
@@ -140,6 +151,24 @@ Environment variables:
 | `PINPOINT_MODE` | `live` for the desk | `demo` runs the fixture workspace, useful for local tests |
 | `PINPOINT_DATA_DIR` | `apps/server/.data` | Where `desk.json` and the other server data live |
 | `PINPOINT_PORT` | `8787` | Local server port (not exposed to the phone) |
+| `PINPOINT_HOST` | `127.0.0.1` | Local bind address. Live non-loopback binding also requires a valid HTTP token. |
+| `PINPOINT_HTTP_TOKEN` | unset | Optional direct live HTTP access. Generate 32 random bytes as 64 hex characters; keep the token private. |
+| `PINPOINT_ALLOWED_HOSTS` | loopback + explicit bind host | Optional additional exact Host values, including the port when applicable. |
+| `PINPOINT_ALLOWED_ORIGINS` | Even WebView; loopback in demo | Optional additional exact browser origins for local access. |
+
+The defaults are enough for pairing; you do not need to generate an HTTP token.
+If a local script previously called a live desk directly, prefer a paired
+device through Pinpoint Cloud. For a private command-line script that really
+needs direct access, set `PINPOINT_HTTP_TOKEN` on the desk and send it as
+`Authorization: Bearer ...` on every request. Keep it out of browser bundles
+and command histories. A non-loopback bind exposes a plain HTTP port: use an
+owner-managed encrypted path if you opt in, not the open internet.
+`npm run demo` and the local simulator still use loopback and fixture data,
+without a token. Demo uses a separate data directory by default; if you
+override it, keep it separate from your live data. The direct
+`apps/glasses/scripts/check-simulator.mjs` check is for the sample server.
+For live data, use a paired device instead of putting the HTTP token into
+a hosted page.
 
 The local server still enforces the usual live-mode privacy gate: set
 `T3_PROJECTS` to the projects Pinpoint may read.
@@ -161,12 +190,21 @@ Cloud → desk:
 Desk → cloud:
 
 ```jsonc
-{ "type": "hello", "name": "so-MacBook" }
+{ "type": "hello", "name": "Desk",
+  "capabilities": ["sentence-review:v1", "thread-message:v1", "thread-live:v1", "safe-gmail-send:v1", "bound-review-send:v1"] }
 { "type": "request-pair-code", "id": "..." }
 { "type": "response", "response": { "id": "...", "status": 200,
   "contentType": "application/json", "bodyBase64": "..." } }
 { "type": "unpair-all", "id": "..." }
 ```
+
+Missing, empty or malformed capability lists mean no new features. The cloud
+checks the current socket just before forwarding. An older desk without
+`bound-review-send:v1` can still read, but cannot save, edit, answer, preview
+or send any review. Restart an updated desk to enable those actions. Paired
+review sends also require updated glasses that supply an `Idempotency-Key`.
+If a write was possibly delivered before the desk disconnected or stopped
+responding, Pinpoint says `Send unconfirmed. Check …` and does not retry it.
 
 The cloud never logs frame contents. The desk prints relay lines with the
 method, route, status and duration, and never the body.

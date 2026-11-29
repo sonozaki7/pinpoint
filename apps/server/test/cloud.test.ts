@@ -1,3 +1,4 @@
+import type { Deck } from '../../../shared/contract.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -159,7 +160,7 @@ describe('cloud environment', () => {
     });
     expect(env.mode).toBe('cloud');
     expect(env.host).toBe('0.0.0.0');
-    expect(env.trustProxy).toBe(true);
+    expect(env.trustedProxyPeer).toBe(''); // the old flag no longer trusts forwarding headers
     expect(env.sampleReplyMs).toBe(2500);
     expect(env.whisperThreads).toBe(9);
     expect(env.t3Url).toBe('');
@@ -219,14 +220,14 @@ describe('cloud HTTP surface', () => {
     }
   });
 
-  it('answers preflight for any origin with the cloud CORS headers', async () => {
+  it('answers allow-listed preflight for phone WebViews with the cloud CORS headers', async () => {
     const context = await makeCloudContext();
     try {
       const response = await context.app.request('/api/inbox', {
         method: 'OPTIONS',
         headers: {
           origin: 'null',
-          'access-control-request-method': 'PUT',
+          'access-control-request-method': 'GET',
           'access-control-request-headers':
             'content-type, x-pinpoint-device, x-pinpoint-token',
         },
@@ -845,4 +846,128 @@ describe('DeviceStore', () => {
     expect(second).not.toBe(first);
     expect(disposed).toBe(1);
   });
+});
+
+
+describe('sample review versions', () => {
+  it.each(['mixed', 'developer', 'everyday'])('supports full versioned and legacy reviews in %s', async (persona) => {
+    const context = await makeCloudContext();
+    const h = headers(DEVICE_A, { 'x-pinpoint-sample': persona, 'Content-Type': 'application/json' });
+    const call = (route: string, method = 'GET', body?: unknown) => context.app.request(route, {
+      headers: h, method, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const inboxItems = async () => (await json<InboxBody>(await call('/api/inbox'))).items;
+    try {
+      const items = await inboxItems();
+      const reviewed = new Set<string>();
+      for (const item of items) {
+        const id = encodeURIComponent(item.threadId);
+        const deck = await json<Deck>(await call('/api/deck/' + id));
+        expect(deck.sourceVersion).toMatch(/^[a-f0-9]{64}$/);
+        const app = item.app ?? 't3';
+        if (item.kind === 'catch-up' || item.attention === 'question' || reviewed.has(app)) continue;
+        expect(deck.sourceText).toBeTruthy();
+        const sentence = [...new Intl.Segmenter('en', { granularity: 'sentence' }).segment(deck.sourceText!)]
+          .find((seg) => seg.segment.trim().length >= 10)!;
+        const quote = sentence.segment.trim();
+        const start = sentence.index + sentence.segment.indexOf(quote);
+        const pointId = `s:${start}-${start + quote.length}`;
+        const version = { sourceMessageId: deck.sourceMessageId, sourceVersion: deck.sourceVersion };
+        const note = { pointId, quote, text: 'Fixture sentence note', verdict: 'note' };
+        if (app === 'gmail') {
+          // Starting from the edit directly must store the version for preview.
+          const result = await call('/api/edit/' + id, 'POST', { ...version, pointId, quote, text: 'say This is the edited sample sentence.' });
+          expect(result.status).toBe(200);
+          expect(await json(result)).toMatchObject({ ok: true, after: 'This is the edited sample sentence.' });
+        } else {
+          const save = await call('/api/review/' + id, 'PUT', { ...version, notes: [note] });
+          expect(save.status, JSON.stringify(await save.clone().json())).toBe(200);
+        }
+        expect(await json(await call('/api/review/' + id))).toMatchObject({
+          ...version, notes: [{ pointId, quote }],
+        });
+        expect((await call('/api/review/' + id + '/preview', 'POST', { ...version, sourceVersion: 'stale' })).status).toBe(409);
+        expect((await call('/api/review/' + id + '/preview', 'POST', version)).status).toBe(200);
+        expect((await call('/api/review/' + id + '/send', 'POST', { ...version, sourceVersion: 'stale' })).status).toBe(409);
+        const send = await call('/api/review/' + id + '/send', 'POST', version);
+        expect(send.status).toBe(200);
+        expect(await json(send)).toMatchObject({ ok: true, delivered: 'sample' });
+        reviewed.add(app);
+      }
+      expect([...reviewed].sort()).toEqual(['gmail', 'notion', 't3']);
+
+      expect((await call('/api/sample/reset', 'POST')).status).toBe(204);
+      const restored = await inboxItems();
+      expect(restored.map((item) => item.threadId)).toEqual(items.map((item) => item.threadId));
+      for (const item of restored) {
+        const id = encodeURIComponent(item.threadId);
+        const deck = await json<Deck>(await call('/api/deck/' + id));
+        const point = deck.points.find((candidate) => candidate.kind === 'question') ?? deck.points[0]!;
+        const note = point.options?.length ? { pointId: point.id, verdict: 'answer', option: point.options[0] } :
+          { pointId: point.id, verdict: 'note', text: 'Legacy sample point' };
+        expect((await call('/api/review/' + id, 'PUT', { notes: [note] })).status).toBe(200);
+        expect((await call('/api/review/' + id + '/preview', 'POST', {})).status).toBe(200);
+        expect(await json(await call('/api/review/' + id + '/send', 'POST', {}))).toMatchObject({
+          ok: true, delivered: 'sample',
+        });
+      }
+      expect((await call('/api/sample/reset', 'POST')).status).toBe(204);
+    } finally {
+      await cleanup(context);
+    }
+  });
+
+  it('requires control keys and the current approval version and returns the exact saved result for a retry', async () => {
+    const context = await makeCloudContext();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const h = headers(DEVICE_A, { 'content-type': 'application/json' });
+      const deck = await json<Deck>(await context.app.request('/api/deck/login-fix', { headers: h }));
+      const call = (body: Record<string, unknown>, key?: string) => context.app.request('/api/thread/login-fix/message', {
+        method: 'POST', headers: { ...h, ...(key ? { 'Idempotency-Key': key } : {}) }, body: JSON.stringify(body),
+      });
+      const approve = { intent: 'approve', expectedMessageId: deck.sourceMessageId, expectedSourceVersion: deck.sourceVersion };
+      expect((await call(approve)).status).toBe(400);
+      expect((await call({ intent: 'reply', text: 'Sample' })).status).toBe(400);
+      expect((await call({ intent: 'steer', text: 'Sample', expectedRunId: 'sample-run' })).status).toBe(400);
+      expect((await call({ intent: 'approve', expectedMessageId: deck.sourceMessageId }, 'missing')).status).toBe(409);
+      expect((await call({ ...approve, expectedSourceVersion: 'stale' }, 'stale')).status).toBe(409);
+      const initial = await json(await call(approve, 'approve'));
+      expect(initial).toMatchObject({ ok: true, delivered: 'sample' });
+      expect(await json(await call(approve, 'approve'))).toEqual(initial);
+      expect(await json(await call(approve, 'again'))).toMatchObject({ ok: false, delivered: 'sample', error: 'Already approved. Nothing sent.' });
+      vi.setSystemTime(Date.now() + 61_000); // same workspace, next request window
+      for (const intent of ['reply', 'steer']) {
+        const input = { intent, text: 'Synthetic', ...(intent === 'steer' ? { expectedRunId: 'sample-run' } : {}) };
+        const result = await json(await call(input, intent));
+        expect(result).toMatchObject({ delivered: 'sample' });
+        expect(await json(await call(input, intent))).toEqual(result);
+        expect((await call({ ...input, text: 'Different' }, intent)).status).toBe(409);
+      }
+      await context.app.request('/api/sample/reset', { method: 'POST', headers: h });
+      expect((await call(approve, 'before-reset')).status).toBe(409);
+    } finally {
+      vi.useRealTimers();
+      await cleanup(context);
+    }
+  });
+});
+
+
+it('returns the exact keyed sample review receipt on a repeat, even after the item has left the inbox', async () => {
+  const context = await makeCloudContext();
+  try {
+    const h = headers(DEVICE_A, {'Idempotency-Key':'sample-review'});
+    const send = () => context.app.request('/api/review/draft-priya/send',{method:'POST',headers:h});
+    const first = await send();
+    expect(first.status).toBe(200);
+    const receipt = await first.json();
+    const second = await send();
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual(receipt);
+    expect((await context.app.request('/api/sample/reset',{method:'POST',headers:h})).status).toBe(204);
+    expect(await (await send()).json()).toEqual(receipt);
+    const inbox = await (await context.app.request('/api/inbox',{headers:h})).json();
+    expect(inbox.items).toEqual(expect.arrayContaining([expect.objectContaining({threadId:'draft-priya'})]));
+  } finally { await cleanup(context); }
 });

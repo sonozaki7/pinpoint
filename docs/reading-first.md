@@ -1,202 +1,124 @@
 # Read first, then pinpoint
 
-**Local implementation note · 29 November 2026.**
+Pinpoint opens coding-agent output on the Even G2 glasses as stationary,
+automatically turning pages. The ring can select an exact sentence, pin a
+spoken note to it, and then decide what to send. Gmail and Notion use the
+same reader and sentence picker, with their own delivery actions.
 
-Pinpoint should let a person understand an agent's work before deciding what to
-change. This revision adds a stationary, paginated reader for the original
-output, beside the existing point-by-point review. It reduces repeated paging
-gestures without treating a summary, a warning flag, or the passage of time as
-proof that the person checked the work.
+## Outline and reading
 
-The reading-first workday is a **sample workspace**. It does not email a
-client, edit a real Notion page, or start or deploy a real agent run. This note
-describes the local code, not a production rollout or a physical G2/R1 test.
+- A long answer with headings opens on **Outline**. It shows the word count,
+  an estimated reading time, the actual section headings and page counts,
+  and **CHECK** next to a section with a flagged passage. It starts reading
+  from the beginning in about four seconds. Short or unsectioned answers
+  open directly in the reader.
+- Swipe in Outline to pause the countdown and move to a heading. Tap to
+  start there. Double-tap in the reader to return to Outline. The decision
+  screen shows **Not shown: N pages** if any original pages were skipped;
+  it does not call the pages that were displayed "read."
+- Pages use up to six stationary text lines. A short footer shows the
+  available gestures in **one row**. It hides a few seconds into automatic
+  reading, leaving the current section and page number. Pausing restores
+  the footer without moving or re-paginating the text. Select 120, 150 or
+  180 words/minute from the hold menu.
+- A swipe turns one page and pauses. A genuine visibility loss pauses the
+  timer. When the same view becomes visible again, it gets the remaining
+  page dwell; hidden time never advances pages. Opening a menu or taking
+  the glasses off does not restart the reader on its own.
 
-## What the reader actually shows
+Headings use the progress/header line rather than repeating in the body.
+Bullets, inline code, and table labels are projected without Markdown
+punctuation. Short adjacent sentences can share a row; the picker marks the
+exact selected segment in that row. Sentences stay on one page when they
+fit. Fenced code opens in full with a tap. Full text preserves original
+positions; Markdown links show only their labels on the glasses. Open
+**Link targets in this output** on the phone page to reveal the actual
+targets. Local paths point at files on the desk computer.
 
-- When the review data contains `sourceText`, the reader uses that original
-  output snapshot, bound to its source-version identifier, `sourceMessageId`. The heading says
-  **Original output**. It is not a newly generated summary.
-- The current layout presents up to five stationary body lines, plus the
-  source title, page position, reading state, and controls. Long output spans
-  as many pages as necessary; long words and URLs continue onto another line
-  instead of losing their tail behind an ellipsis.
-- The reading engine keeps ranges as JavaScript string positions (UTF-16 offsets). Joining the raw
-  `sourceText` of every page reconstructs the input string exactly, including
-  hard line breaks, tabs, and whitespace. Reflow changes the presentation,
-  not the stored source.
-- **Display fidelity is a separate limit.** The current display adapter uses
-  the existing ASCII fallback. Unsupported glyphs can be substituted or
-  omitted, and rich formatting or meaningful code indentation is not
-  preserved on screen. The English samples are not evidence of complete
-  multilingual, code, table, or diagram reading. Use the original source on
-  a phone or desktop when layout or unsupported characters carry meaning.
-- If the exact original source is unavailable, the reader joins the existing
-  verified point quotes. The heading explicitly says **Quoted excerpts**,
-  not Original output or Full output. Those excerpts may omit context and
-  must not be sold as a comprehensive review of the original.
+## Pick and decide
 
-Original-source availability depends on the data supplied by the source
-adapter. Adding a reader does not prove that every existing or future
-connector supplies a complete source snapshot.
+Tap once to highlight a flagged sentence, or the first sentence if there
+is no flag. Swipe to the exact sentence, tap again, and speak. Recording
+stops on silence; the note appears as **You said: …**. Double-tap returns
+to reading at the same page. Existing deck points keep their IDs; other
+sentences use the exact UTF-16 start and end positions and the exact quote.
 
-## Low-input controls, with a real pause
+When the answer ends, **Decide** focuses **Send changes**, **Approve**, or
+**Reply** as appropriate. Clear proposals put Approve first. Other idle
+T3 answers keep Reply first and Approve below it. Opening a decision or
+playing a page never sends. A deliberate send has a five-second Undo window.
 
-Normal review exposes **Read output** in its menu. The workday demo can enter
-the reader directly when a thread opens. In both cases the reader begins
-paused: the person decides whether to start automatic paging.
+- Approve sends both the assistant message ID and the desk-provided hash of
+  the exact displayed version. With no hash, Approve is unavailable and the
+  app says **Update Pinpoint on your computer**. A different hash triggers
+  a fresh read even if the message ID did not change.
+- Notes remain tied to their original version. **Earlier notes** shows
+  retained words as **Made on an older version**. They are never copied to
+  the new active draft or sent from it. The app keeps a local copy scoped
+  to the workspace before allowing the old desk draft to be replaced.
+- Errors name the next action. A stale Gmail edit keeps the spoken note
+  visible and offers Refresh; an unsupported draft directs the user to
+  Gmail. A known busy agent or already-used approval says nothing was
+  sent. Unknown delivery shows **Send unconfirmed. Check T3.**, retains
+  the words, and does not offer a repeat send.
 
-| Action | Current behaviour |
-| --- | --- |
-| Tap in the reader | Start or pause automatic page advance. It does not approve or send anything. |
-| Swipe forward or back | Move one page and pause. The person can reread a difficult passage without a running timer. |
-| Hold / contextual menu | Pause reading and choose an available **Review: …** passage on the current page, restart from the beginning, or choose a reading pace. |
-| Pace setting | Slow 120, normal 150, or fast 180 words/minute. A changed pace gives the current page a fresh dwell if auto reading is playing. |
-| Double-tap / Back | Leave the reader for review and pause it. **Continue reading** returns to the same session position when the snapshot still matches. |
-| End of output | Remain on the last page, stopped. Reaching the end does not create notes, mark the output approved, or send a review. |
+## Live
 
-Automatic dwell uses the amount of text on each page plus settling time; it is
-not a fixed rapid slideshow. The engine also allows extra time for long
-identifiers and bounds its dwell interval. A delayed timer advances at most
-one page, rather than skipping unread pages after the app has been asleep.
+A working inbox row opens **Live**. It shows elapsed time and the latest
+visible progress from T3. Polling runs only while the Live screen is
+visible. Tap **Steer now**, speak, and read the transcript during Undo.
+The resulting receipt reports what the server confirmed. A rejected late
+steer offers **Send as reply** only when the server confirmed it didn't
+send the steer. Every reply, steer, and approval carries one saved
+idempotency key. A lost reply is never a cue to resend. Only an explicit
+success with no reported mode says **Sent. Check the thread.** A fresh
+answer is one tap from Live.
 
-The app pauses when it receives a relevant background, surface, exit, or
-glasses-off event. That is implemented event handling, not proof that every
-host/firmware version delivers those events reliably. Returning to the app or
-putting the glasses back on is not a guarantee that a bookmark survives.
+## Verification boundaries and tools
 
-### Bookmarks are session state, not durable storage
+`?mock=1&sample=1` uses simulated progress, transcription and sends. The
+public test fixture substitutes example URLs for the real rehearsal's
+private Markdown link destinations. The official Even Hub simulator
+checks native text, images, and gestures on the 576×288 display. It
+doesn't prove physical G2 brightness, R1 behavior, Bluetooth timing,
+microphone quality, or delivery to a real T3 run.
 
-The current bookmark covers the back-to-review / Continue reading path. It is
-reused only for the same thread, source message version, and unchanged source
-text. A changed snapshot, reset, new thread, or cold reload must not reuse a
-stale source position. The reader's bookmark is **not persisted across app
-reloads**. Do not promise lock-screen resume or cross-device reading recovery
-from this implementation alone.
+Run `npm --prefix apps/glasses test` and
+`npm --prefix apps/glasses run test:ui` for automated checks. From
+`apps/glasses`, run `node scripts/capture-live-ui.mjs ../../demo/out/live/rehearsal-plan.md`
+for native images. Use `--errors` for controlled error screenshots and
+`--timing` with the rehearsal file to check real-time page turns. Captures
+live under the ignored `demo/out/live-ui-checks/pass2/` directory.
 
-## Pin a passage after understanding it
+### Gmail delivery checks
 
-The person does not have to wait for the app to flag a line. After pausing,
-the review menu offers existing point quotes that genuinely overlap the
-current source page. Choosing one opens that point in the review view and
-keeps the routine points individually reachable. The existing voice or option
-workflow then attaches the response to that point.
+Gmail sends require an open draft: there is no send shortcut on its inbox row.
+If delivery is unconfirmed, the glasses say **Send unconfirmed. Check Gmail.**
+The spoken note and no-resend marker are saved on this installation for that
+exact draft version, even if you go back, refresh or reload. If local storage
+can't save the marker, Pinpoint does not send; open the draft in Gmail instead.
+The desk also keeps its own send record to prevent another delivery attempt.
 
-There are important boundaries:
+Before the undo timer starts, Pinpoint waits for any note or edit save to
+finish. For Gmail it shows the desk-provided recipient in full on both the
+Send choice and the timer, and sends the same displayed version and saved
+revision. A rejected save or a stale revision never sends the draft.
 
-- This is **not arbitrary text selection**. There is no character cursor,
-  free-form drag selection, or guarantee that every sentence has a point.
-- If a page has no matching quoted point, the app does not guess a nearby
-  sentence. Continue reading or return to the existing review points.
-- Quote matching uses the original text and checks both thread identity and
-  source version. It does not turn a paraphrase into an invented exact quote.
-- Playing through pages does not add a verdict, mark additional points seen,
-  or make sending more automatic. A separate deliberate review action is
-  still needed.
+### Save confirmation and unknown delivery
 
-### Original snapshot versus a changed draft
+A successful HTTP status is not enough to start the review countdown.
+Pinpoint checks the desk's saved thread, message, version, and notes against
+the screen. For a point, the quote must match the quote on that exact deck;
+a sentence note must keep its exact quote. The comparison ignores only the
+desk's internal deck binding, the save time, points marked seen, audio
+duration, property order, and the order in which notes are returned. It
+does not ignore changed words, point IDs, quotes, verdicts, options or edits.
+Gmail changes require the desk's saved revision. T3 and Notion do not
+require the presence of a Gmail-style revision, but send it when supplied.
 
-For example, the Gmail source snapshot can contain **Friday 17:00**. The person
-dictates **Friday 12:00**, and the draft-review view shows the revised sentence.
-Returning to **Original output** still reads the original 17:00 snapshot; it
-does not silently mix old context and new draft text. The original reader is
-therefore **not a full view of the current edited draft**. A refreshed source
-version must be opened as a new snapshot. A Notion paragraph comment likewise
-does not imply that the paragraph itself was rewritten.
-
-## One client pilot, three recognisable sources
-
-The records in [`shared/workday-demo.ts`](../shared/workday-demo.ts) follow
-Mika, an independent developer preparing the Aster pilot for the same client,
-Priya. They use the app's existing service identities and marks rather than
-invented icons or anonymous agent cards.
-
-| Source | What the person reads | What the person decides |
-| --- | --- | --- |
-| **Gmail · Google Workspace** | Priya's latest note requests Friday 12:00. A draft prepared before that note arrived still offers 17:00, based on the earlier engineering checklist. | Spot the stale-context mismatch without a pre-flag; pin the handover sentence and dictate noon, moving the optional import walkthrough to Monday. The sample shows a changed draft, not a sent email. |
-| **Notion** | A pilot checklist proposes opening public sign-up after handover, while the client will evaluate the pilot and report back on Monday. | Distinguish handover from client acceptance; attach a comment to keep sign-up pilot-only until Priya accepts it. The sample does not claim a real comment or page rewrite. |
-| **T3 Code · coding agent** | A reasonable implementation proposal explains duplicate-import protection, manual recovery, pilot invitations, and the public rollout decision. | Choose the recommended **After client acceptance** option, another offered option, or use the existing response workflow. The continuation is simulated; nothing is deployed. |
-
-These are complete 131-, 148-, and 163-word sample sources, with six exact,
-ordered quote-backed points each. The Gmail and Notion examples deliberately
-have no automatic risk flags: the person has to read the relevant context.
-Google Workspace here means the **Gmail source shown**; this is not a claim
-that Calendar, Docs, Drive, or every MCP tool has been integrated. MCP (Model
-Context Protocol) is a way an agent connects to tools; this revision does not
-add a universal MCP connector or discover arbitrary external services.
-
-### Trying the local sample
-
-Run the existing glasses development command and use its printed local URL
-with `?mock=1&sample=1&workday=1`:
-
-```sh
-npm --prefix apps/glasses run dev
-```
-
-Open a workday thread, tap to start reading, pause on a meaningful passage,
-then use the review menu to choose its quote-backed point. `workday=1` opens
-the reader first; normal review also offers the Read output menu entry. These
-sample flags are not an account login, an external-service send, or live API
-evidence.
-
-## Why stationary pages, not an always-moving ticker?
-
-**Design inference:** stable pages give the person a place to pause, reread,
-and attach a response while reducing repeated swipes. This is a design choice
-to test, not a demonstrated speed or comprehension advantage over every other
-reading method. Horizontal ticker text is not implemented in this revision.
-
-W3C's [Pause, Stop, Hide guidance](https://www.w3.org/WAI/WCAG22/Understanding/pause-stop-hide)
-explains why users need control over moving or auto-updating information and
-why such presentation can distract or impede readers. It supports making
-pause/control first-class; it does **not** prove that this G2 design is more
-readable, make 150 words/minute right for everyone, or certify the app's
-accessibility.
-
-## Browser, native SDK, and physical-device evidence
-
-The SDK (software development kit) is the app's bridge to the Even host and
-glasses. Even's [Display & UI System documentation](https://hub.evenrealities.com/docs/build/display)
-describes a 576 × 288 SDK-container canvas, not arbitrary on-glasses HTML.
-Its native text interface has fixed font/layout constraints and glyph limits.
-The browser's styled mirror is therefore useful for interaction and
-presentation checks, but it is not itself a native-device capture.
-
-The reader has a native container layout, with a title/status area, a
-five-line body, a footer, and the existing event-capture layer. Its source
-identity follows the current thread. Even's [Page Lifecycle documentation](https://hub.evenrealities.com/docs/build/page-lifecycle)
-distinguishes in-place text updates from whole-page rebuilds; neither an SDK
-success result nor a browser animation measures the user's physical display
-latency or legibility.
-
-The official [Simulator documentation](https://hub.evenrealities.com/docs/test/simulator)
-explicitly distinguishes its layout/event simulation from hardware timing and
-performance. The reader's logic and container-fit tests do not establish
-physical R1 gestures, Bluetooth Low Energy (BLE) timing, wear events, comfort while reading, or
-on-glasses comprehension. Native contextual-menu behaviour and readability
-still need real G2/R1 testing. Even's [Background & Lifecycle documentation](https://hub.evenrealities.com/docs/build/background-lifecycle)
-also explains why hosted WebView lifecycle behaviour and persisted state must
-be considered separately from an uninterrupted browser session.
-
-## Implementation and verification map
-
-- [`reader.ts`](../apps/glasses/src/reader.ts): lossless source ranges,
-  wrapping, page timing, manual movement, pause, and pace.
-- [`reading-flow.ts`](../apps/glasses/src/reading-flow.ts): original/excerpt
-  distinction, same-snapshot bookmarks, and page-to-point anchoring.
-- [`display.ts`](../apps/glasses/src/display.ts) and
-  [`even.ts`](../apps/glasses/src/even.ts): labels, menus, service identity,
-  glyph fallback, and native layout.
-- [`reader.test.ts`](../apps/glasses/test/reader.test.ts): source preservation,
-  long content, quote ranges, pacing, and invalid inputs.
-- [`reading-flow.test.ts`](../apps/glasses/test/reading-flow.test.ts): unflagged
-  anchors, honest fallback, changed snapshots, no automatic approval/send,
-  and container fit.
-- [`workday-demo.test.ts`](../apps/glasses/test/workday-demo.test.ts): coherent
-  schedule, exact quotes, real edit-grammar compatibility, and explicit
-  sample-only continuation semantics.
-
-These tests describe implemented behaviour. Consult the task's current check
-results for execution status; this note is not a claim of a fresh production
-deployment, external-service delivery, or successful human comprehension test.
+Before dispatch, the glasses save the request key and confirmation on this
+installation. If the response is lost or ambiguous, Pinpoint keeps the
+words and asks the person to check the destination. Reloading or reopening
+does not offer another send of the same review. There is no automatic replay.
+Completed speech can finish transcribing while the app is hidden; coming
+back never restarts a send countdown.

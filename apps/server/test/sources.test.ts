@@ -1,7 +1,10 @@
+import { createHash } from 'node:crypto';
+import { NotionConnector } from '../src/connectors/notion.js';
+import type { ReviewedDraftConnector } from '../src/connectors/gmail.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type {
   Deck,
   EditResult,
@@ -9,7 +12,6 @@ import type {
   SendResult,
 } from '../../../shared/contract.js';
 import type {
-  DraftConnector,
   DraftMessage,
   NoteHit,
   NotesConnector,
@@ -28,8 +30,8 @@ import type { Splitter } from '../src/core/splitter/types.js';
 import type { AttentionSource, AttentionThread } from '../src/core/types.js';
 import { createApp } from '../src/http/app.js';
 import { createSources } from '../src/sources/index.js';
-import { GmailDraftSource } from '../src/sources/gmail.js';
-import { NotionReviewSource } from '../src/sources/notion.js';
+import { GmailDraftSource, withGmailReview } from '../src/sources/gmail.js';
+import { NotionReviewSource, anchorFor } from '../src/sources/notion.js';
 import type { VoiceTranscriber } from '../src/voice/service.js';
 
 const stubVoice: VoiceTranscriber = {
@@ -60,7 +62,7 @@ const blocks = [
   { id: 'blk-4', text: 'Available to every customer starting today.' },
 ];
 
-function fakeNotion(options: { rejectBlockComment?: boolean } = {}) {
+function fakeNotion(options: { rejectBlockComment?: boolean; customBlocks?: typeof blocks } = {}) {
   const calls: {
     blockComments: { blockId: string; text: string }[];
     pageComments: { pageId: string; text: string }[];
@@ -83,7 +85,7 @@ function fakeNotion(options: { rejectBlockComment?: boolean } = {}) {
         url: 'https://www.notion.so/page-1',
         title: 'Launch post: Pinpoint 1.0 (draft)',
         updatedAt: '2026-11-27T09:00:00.000Z',
-        blocks: blocks.map((block) => ({ ...block })),
+        blocks: (options.customBlocks ?? blocks).map((block) => ({ ...block })),
       };
     },
     async commentOnBlock(blockId, text) {
@@ -136,20 +138,27 @@ function gmailDraft(): DraftMessage {
   };
 }
 
-function fakeGmail() {
+function fakeGmail(body?: string) {
+  const original = {...gmailDraft(), ...(body !== undefined ? {body} : {})};
   const calls: { updated: string[]; sent: number } = { updated: [], sent: 0 };
-  const drafts: DraftConnector = {
+  const drafts: ReviewedDraftConnector = {
     async listDrafts() {
-      return [gmailDraft()];
+      return [original];
     },
     async getDraft() {
-      return gmailDraft();
+      return original;
     },
-    async updateDraft(_id, body) {
-      calls.updated.push(body);
-      return { id: 'draft-1', link: gmailDraft().link };
+    async getReviewedDraft() {
+      return { draft: original, version: createHash('sha256').update(original.body).digest('hex'), raw: 'fixture', recipient: 'you' };
+    },
+    async updateDraft() {
+      throw new Error('Legacy update should never be used for review sends');
     },
     async sendDraft() {
+      throw new Error('Legacy send should never be used for review sends');
+    },
+    async sendReviewedDraft(_snapshot, body) {
+      calls.updated.push(body);
       calls.sent += 1;
       return {
         id: 'sent-1',
@@ -272,29 +281,216 @@ describe('Notion review source', () => {
     expect(delivery.receipt?.lines[0]?.text).toBe('0 comments on Launch post');
   });
 
-  it('falls back to a page comment that quotes the sentence', async () => {
-    const { reviews, calls } = fakeNotion({ rejectBlockComment: true });
-    const source = new NotionReviewSource({ notion: reviews });
-    const detail = await source.getSource('notion:page-1');
-    const deck = await notionDeck(detail.source);
-    const point = deck.points[3]!;
-    const delivery = await source.deliver({
-      thread: notionThread(),
-      deck,
-      draft: {
-        threadId: 'notion:page-1',
-        sourceMessageId: detail.source.sourceMessageId,
-        notes: [{ pointId: point.id, verdict: 'note', text: 'Check the rollout.' }],
-        seen: [],
-        updatedAt: new Date().toISOString(),
-      },
-      message: 'review',
-      source: detail.source,
+  it.each(['text changed', 'same words on replacement blocks'] as const)(
+    'does not write an old Notion review when %s before delivery', async (change) => {
+      const { reviews, calls } = fakeNotion();
+      const source = new NotionReviewSource({ notion: reviews });
+      const { source: original } = await source.getSource('notion:page-1');
+      const deck = await notionDeck(original);
+      const read = reviews.getReviewPage.bind(reviews);
+      reviews.getReviewPage = async (id) => ({
+        ...await read(id),
+        blocks: blocks.map((block) => change === 'text changed'
+          ? {...block, text:block.text + ' Updated.'} : {...block, id:'replacement-' + block.id}),
+      });
+      await expect(source.deliver({thread:notionThread(),deck,source:original,message:'',
+        draft:{threadId:deck.threadId,sourceMessageId:original.sourceMessageId,
+          seen:[],notes:[],updatedAt:deck.createdAt},
+      })).rejects.toMatchObject({reason:{code:'changed',message:'Notion page changed. Review it again.'}});
+      expect(calls.blockComments).toEqual([]);
+      expect(calls.pageComments).toEqual([]);
+      expect(calls.statuses).toEqual([]);
     });
-    expect(calls.pageComments).toHaveLength(1);
-    expect(calls.pageComments[0]!.pageId).toBe('page-1');
-    expect(calls.pageComments[0]!.text).toContain('"Available to every customer starting today."');
-    expect(delivery.receipt?.lines[0]?.text).toBe('1 comment on Launch post');
+
+  it('does not guess that an unreadable Notion page is still the reviewed version', async () => {
+    const { reviews, calls } = fakeNotion();
+    const source = new NotionReviewSource({ notion: reviews });
+    const { source: original } = await source.getSource('notion:page-1');
+    const deck = await notionDeck(original);
+    reviews.getReviewPage = async () => { throw new TypeError('read disconnected'); };
+    await expect(source.deliver({thread:notionThread(),deck,source:original,message:'',
+      draft:{threadId:deck.threadId,sourceMessageId:original.sourceMessageId,
+        seen:[],notes:[],updatedAt:deck.createdAt},
+    })).rejects.toMatchObject({reason:{code:'source_error',message:'Could not verify Notion. Nothing posted.'}});
+    expect(calls.blockComments).toEqual([]);
+    expect(calls.statuses).toEqual([]);
+  });
+
+  it.each(['changed', 'unreadable'] as const)(
+    'keeps confirmed Notion comments but never updates status when the page becomes %s during the batch', async (change) => {
+      const { reviews, calls } = fakeNotion();
+      const source = new NotionReviewSource({ notion: reviews });
+      const { source: original } = await source.getSource('notion:page-1');
+      const deck = await notionDeck(original);
+      const read = reviews.getReviewPage.bind(reviews);
+      const comment = reviews.commentOnBlock.bind(reviews);
+      reviews.commentOnBlock = async (id,text) => {
+        await comment(id,text);
+        reviews.getReviewPage = change === 'unreadable'
+          ? async () => { throw new TypeError('read disconnected after comment'); }
+          : async (pageId) => ({...await read(pageId),blocks:[...blocks,{id:'new-block',text:'New unreviewed content.'}]});
+      };
+      const result = await source.deliver({thread:notionThread(),deck,source:original,message:'',
+        draft:{threadId:deck.threadId,sourceMessageId:original.sourceMessageId,
+          seen:[],updatedAt:deck.createdAt,notes:[{pointId:deck.points[0]!.id,verdict:'note',text:'Check this.'}]},
+      });
+      expect(calls.blockComments).toHaveLength(1);
+      expect(calls.statuses).toEqual([]);
+      expect(result.error).toBe('Send unconfirmed. Check Notion.');
+      expect(result.receipt?.lines.map(({text,ok})=>({text,ok}))).toEqual([
+        {text:'1 of 1 comments confirmed',ok:true},
+        {text:change === 'changed' ? 'Page changed. Status not attempted' : 'Page unverified. Status not attempted',ok:false},
+      ]);
+    });
+
+  it.each([429,403])('stops at a proven first refusal (%i), with nothing posted', async (status) => {
+    const fixture = fakeNotion();
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      object:'error',status,code:status===429 ? 'rate_limited' : 'restricted_resource',
+    },{status}));
+    const notion = new NotionConnector({token:'fixture-only',fetchImpl,retryDelay:0});
+    fixture.reviews.commentOnBlock = notion.commentOnBlock.bind(notion);
+    const source = new NotionReviewSource({notion:fixture.reviews});
+    const {source:detail} = await source.getSource('notion:page-1');
+    const deck = await notionDeck(detail);
+    const deliver = source.deliver({
+      thread:notionThread(),deck,source:detail,message:'',
+      draft:{threadId:deck.threadId,sourceMessageId:detail.sourceMessageId,seen:[],updatedAt:deck.createdAt,
+        notes:deck.points.map(({id})=>({pointId:id,verdict:'note',text:'Check this.'}))},
+    });
+    await expect(deliver).rejects.toMatchObject({reason:{code:'notion_refused',message:'Notion refused the comment. Nothing posted.'}});
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]![1]?.body)).parent).toEqual({block_id:'blk-1'});
+    expect(fixture.calls.pageComments).toEqual([]);
+    expect(fixture.calls.statuses).toEqual([]);
+  });
+
+  it.each(['refused second comment','lost second comment','refused status','lost status'] as const)(
+    'keeps only confirmed progress in the receipt after %s', async (caseName) => {
+      const fixture = fakeNotion();
+      const targets:string[] = [];
+      const fetchImpl = vi.fn<typeof fetch>(async (_url,init) => {
+        const request = JSON.parse(String(init?.body)) as {parent:{block_id:string}};
+        targets.push(request.parent.block_id);
+        if (targets.length===2 && caseName.endsWith('comment')) {
+          if (caseName.startsWith('lost')) throw new TypeError('connection dropped after upload');
+          return Response.json({object:'error',status:400,code:'validation_error'},{status:400});
+        }
+        return Response.json({object:'comment',id:'comment-fixture'});
+      });
+      const notion = new NotionConnector({token:'fixture-only',fetchImpl,retryDelay:0});
+      fixture.reviews.commentOnBlock = notion.commentOnBlock.bind(notion);
+      const statusFetch = vi.fn<typeof fetch>(async (url,init) => {
+        if (init?.method==='GET') return String(url).includes('/databases/')
+          ? Response.json({data_sources:[{id:'fixture-source'}]})
+          : Response.json({properties:{Name:{type:'title'},Status:{type:'status'}}});
+        if(caseName==='lost status') throw new TypeError('connection dropped after upload');
+        return Response.json({object:'error',status:403,code:'restricted_resource'},{status:403});
+      });
+      const statusNotion = new NotionConnector({token:'fixture-only',reviewDb:'fixture',fetchImpl:statusFetch,retryDelay:0});
+      fixture.reviews.setReviewStatus = statusNotion.setReviewStatus.bind(statusNotion);
+      const source = new NotionReviewSource({notion:fixture.reviews});
+      const {source:detail} = await source.getSource('notion:page-1');
+      const deck = await notionDeck(detail);
+      const result = await source.deliver({thread:notionThread(),deck,source:detail,message:'',
+        draft:{threadId:deck.threadId,sourceMessageId:detail.sourceMessageId,seen:[],updatedAt:deck.createdAt,
+          notes:deck.points.slice(0,3).map(({id})=>({pointId:id,verdict:'note',text:'Check this.'}))},
+      });
+      expect(result.error).toBe('Send unconfirmed. Check Notion.');
+      expect(fixture.calls.pageComments).toEqual([]);
+      const statusWrites = statusFetch.mock.calls.filter(([,init])=>init?.method==='PATCH');
+      const receipt=result.receipt?.lines.map(({text,ok})=>({text,ok}));
+      if(caseName.endsWith('comment')) {
+        expect(targets).toEqual(['blk-1','blk-2']);
+        expect(statusFetch).not.toHaveBeenCalled();
+        expect(receipt).toEqual([
+          {text:'1 of 3 comments confirmed',ok:true},
+          {text:caseName.startsWith('lost') ? 'Comment 2 unconfirmed' : 'Comment 2 refused',ok:false},
+          {text:'Status not attempted',ok:false},
+        ]);
+      } else {
+        expect(targets).toEqual(['blk-1','blk-2','blk-3']);
+        expect(statusWrites).toHaveLength(1);
+        expect(receipt).toEqual([
+          {text:'3 of 3 comments confirmed',ok:true},
+          {text:caseName.startsWith('lost') ? 'Status unconfirmed' : 'Status refused',ok:false},
+        ]);
+      }
+    });
+
+  it('refuses a fuzzy block before posting any part of the review', async () => {
+    const fixture = fakeNotion();
+    const source = new NotionReviewSource({notion:fixture.reviews});
+    const {source:detail} = await source.getSource('notion:page-1');
+    const deck = await notionDeck(detail);
+    const first = deck.points[0]!, second = deck.points[1]!;
+    // A cached/model anchor alone cannot prove a quote is on this block.
+    second.quote = 'The launch with new customers.';
+    second.anchor = 'blk-2';
+    await expect(source.deliver({thread:notionThread(),deck,source:detail,message:'',
+      draft:{threadId:deck.threadId,sourceMessageId:detail.sourceMessageId,seen:[],updatedAt:deck.createdAt,
+        notes:[first,second].map(({id})=>({pointId:id,verdict:'note',text:'Check this.'}))},
+    })).rejects.toMatchObject({reason:{code:'changed'}});
+    expect(fixture.calls.blockComments).toEqual([]);
+    expect(fixture.calls.pageComments).toEqual([]);
+    expect(fixture.calls.statuses).toEqual([]);
+  });
+
+
+  it.each([
+    ['the quote is on two blocks', ['Same wording.', 'Same wording.']],
+    ['one occurrence crosses a block boundary', ['Same', 'wording.', 'Same wording.']],
+  ] as const)('does not trust a cached anchor when %s', async (_label, texts) => {
+    const {reviews} = fakeNotion({customBlocks:texts.map((text,index)=>({id:'block-'+index,text}))});
+    const {source} = await new NotionReviewSource({notion:reviews}).getSource('notion:page-1');
+    const deck = await notionDeck(source);
+    const candidate = deck.points[0]!;
+    expect(anchorFor({...candidate,quote:'Same wording.',anchor:'block-0'},source)).toBeUndefined();
+  });
+
+  it('keeps a partial real-adapter result blocked by the journal, with a different key and after restart', async () => {
+    const fixture = fakeNotion();
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({object:'comment',id:'confirmed'}))
+      .mockResolvedValue(Response.json({object:'error',status:503,code:'service_unavailable'}, {status:503}));
+    const connector = new NotionConnector({token:'fixture-only',fetchImpl,retryDelay:0});
+    fixture.reviews.commentOnBlock = connector.commentOnBlock.bind(connector);
+    const source = new NotionReviewSource({notion:fixture.reviews});
+    const dir = tempDir();
+    const initService = () => {
+      const env=readEnv({PINPOINT_MODE:'live',PINPOINT_DATA_DIR:dir,T3_PROJECTS:'fixture'});
+      return new PinpointService({env,t3:new FakeT3Client([]),t3Live:false,sources:[source],
+        telegram:new FakeTelegramNotifier(),splitter,decks:new DeckStore(dir),reviews:new ReviewStore(dir),voice:stubVoice});
+    };
+    const service=initService();
+    let restarted: PinpointService | undefined;
+    try {
+      await service.preload();
+      const id='notion:page-1';
+      const ready=await service.getDeckHttp(id);
+      if(ready.status!=='ready') throw new Error('Expected a fixture deck');
+      const notes=ready.deck.points.slice(0,3).map(({id:pointId})=>({pointId,verdict:'note' as const,text:'Fixture feedback.'}));
+      const draft=await service.putDraft(id,{sourceVersion:ready.deck.sourceVersion,notes});
+      const options={sourceVersion:draft.sourceVersion,revision:draft.revision,requestKey:'original'};
+      const result=await service.send(id,options);
+      expect(result).toMatchObject({ok:false,code:'send_unconfirmed',error:'Send unconfirmed. Check Notion.'});
+      expect(result.receipt?.lines.map(({text,ok})=>({text,ok}))).toEqual([
+        {text:'1 of 3 comments confirmed',ok:true},
+        {text:'Comment 2 unconfirmed',ok:false},
+        {text:'Status not attempted',ok:false},
+      ]);
+      expect(await service.send(id,options)).toEqual(result);
+      restarted=initService();
+      await restarted.preload();
+      expect(await restarted.send(id,{...options,requestKey:'fresh-key'})).toEqual(result);
+      expect(fetchImpl.mock.calls.map(([,init])=>JSON.parse(String(init?.body)).parent))
+        .toEqual([{block_id:'blk-1'},{block_id:'blk-2'}]);
+      expect(fixture.calls.pageComments).toEqual([]);
+      expect(fixture.calls.statuses).toEqual([]);
+    } finally {
+      await service.stop();
+      await restarted?.stop();
+      fs.rmSync(dir,{recursive:true,force:true});
+    }
   });
 });
 
@@ -318,7 +514,7 @@ describe('Gmail draft source', () => {
     );
   });
 
-  it('edits one sentence, updates the draft and sends it', async () => {
+  it('edits one sentence and sends the verified version', async () => {
     const { drafts, notes, calls } = fakeGmail();
     const source = new GmailDraftSource({ drafts, notes });
     const detail = await source.getSource('gmail:draft-1');
@@ -361,13 +557,9 @@ describe('Gmail draft source', () => {
       seen: [],
       updatedAt: new Date().toISOString(),
     };
-    const delivery = await source.deliver({
-      thread,
-      deck,
-      draft,
-      message: 'review',
-      source: detail.source,
-    });
+    const delivery = await withGmailReview({ sourceVersion:deck.sourceVersion, revision:'fixture' }, '/unused',
+      () => source.deliver({ thread, deck, draft, message:'review', source: detail.source }),
+      {currentRevision: () => 'fixture'});
     expect(calls.updated).toHaveLength(1);
     expect(calls.updated[0]).toContain("We're happy to agree to net-45 payment terms.");
     expect(calls.updated[0]).not.toContain('net-60');
@@ -532,6 +724,80 @@ describe('source merging', () => {
     } finally {
       await service?.stop();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('free-sentence notes on external sources', () => {
+  it('uses the offset to choose the exact Notion block for a repeated sentence', async () => {
+    const repeated = 'Identical sentence.';
+    const {reviews, calls} = fakeNotion({customBlocks: [
+      {id:'first-block', text:'  '+repeated}, {id:'second-block',text:repeated+'   '},
+    ]});
+    const source = new NotionReviewSource({notion:reviews});
+    const detail = await source.getSource('notion:page-1');
+    const deck = await notionDeck(detail.source);
+    const start = detail.source.text.lastIndexOf(repeated);
+    const draft: ReviewDraft = {
+      threadId:deck.threadId, sourceMessageId:detail.source.sourceMessageId, updatedAt:deck.createdAt,
+      seen:[], notes:[{verdict:'object', pointId:`s:${start}-${start+repeated.length}`, quote:repeated, text:'Change only the second'}],
+    };
+    await source.deliver({thread:notionThread(), deck, draft, source:detail.source, message:''});
+    expect(calls.blockComments).toEqual([{blockId:'second-block',text:'"Identical sentence." — Change: Change only the second — via Pinpoint (G2)'}]);
+    expect(calls.pageComments).toEqual([]);
+  });
+
+  it('fails before writing when a Notion selection crosses blocks, and never falls back to a page comment', async () => {
+    const {reviews,calls} = fakeNotion({rejectBlockComment:true});
+    const source = new NotionReviewSource({notion:reviews});
+    const detail = await source.getSource('notion:page-1');
+    const deck = await notionDeck(detail.source);
+    const draft = (end: number): ReviewDraft => ({
+      threadId:deck.threadId,sourceMessageId:detail.source.sourceMessageId,updatedAt:deck.createdAt,
+      seen:[],notes:[{verdict:'note',pointId:`s:0-${end}`,quote:detail.source.text.slice(0,end)}],
+    });
+    const deliver = (end: number) => source.deliver({thread:notionThread(),deck,draft:draft(end),source:detail.source,message:''});
+    await expect(deliver(blocks[0]!.text.length+4)).rejects.toThrow("Can't find the exact Notion block.");
+    await expect(deliver(blocks[0]!.text.length)).resolves.toMatchObject({error:'Send unconfirmed. Check Notion.'});
+    expect(calls.blockComments).toEqual([]);
+    expect(calls.pageComments).toEqual([]);
+    expect(calls.statuses).toEqual([]);
+  });
+
+  it('edits only the selected occurrence in Gmail using the normal HTTP edit and send paths', async () => {
+    const quote = 'The packet is ready.';
+    const original = `Hi,\r\n\r\n${quote}  ${quote}\r\n\r\nThanks`;
+    const {drafts, calls} = fakeGmail(original);
+    const source = new GmailDraftSource({drafts});
+    const dir = tempDir();
+    const service = new PinpointService({
+      env:readEnv({PINPOINT_MODE:'live', PINPOINT_DATA_DIR:dir, T3_PROJECTS:'fixture'}),
+      t3:new FakeT3Client([]), t3Live:false, telegram:new FakeTelegramNotifier(), voice:stubVoice,
+      splitter:createNaiveSplitter(), decks:new DeckStore(dir), reviews:new ReviewStore(dir), sources:[source],
+    });
+    try {
+      const app = createApp({service});
+      await service.preload();
+      const id = 'gmail:draft-1';
+      const deck = await (await app.request('/api/deck/'+id)).json() as Deck;
+      const start = original.lastIndexOf(quote);
+      const pointId = `s:${start}-${start+quote.length}`;
+      const edit = await app.request('/api/edit/'+id,{
+        method:'POST', body:JSON.stringify({pointId, quote, sourceMessageId:deck.sourceMessageId, sourceVersion:deck.sourceVersion,text:'say The package is ready.'}),
+      });
+      expect(edit.status).toBe(200);
+      const response = await edit.json();
+      expect(response).toMatchObject({ok:true, before:quote, after:'The package is ready.'});
+      expect(response.revision).toEqual(expect.any(String));
+      const send = await app.request('/api/review/'+id+'/send',{
+        method:'POST',headers:{'idempotency-key':'gmail-edited-fixture'},body:JSON.stringify({sourceVersion:deck.sourceVersion, revision:response.revision}),
+      });
+      expect(send.status).toBe(200);
+      expect(calls.updated).toEqual([original.slice(0,start)+'The package is ready.'+original.slice(start+quote.length)]);
+      expect(calls.sent).toBe(1);
+    } finally {
+      await service.stop();
+      fs.rmSync(dir,{recursive:true,force:true});
     }
   });
 });

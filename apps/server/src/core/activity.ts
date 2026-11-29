@@ -213,15 +213,12 @@ export class CatchUpService {
   }
 
   /** Sending the catch-up marks exactly the lines that were shown as seen. */
-  markSeen(deviceId: string): number {
-    const shown = this.pending.get(deviceId);
+  markSeen(deviceId: string, entries?: readonly CatchUpEntry[]): number {
+    const shown = entries ?? this.pending.get(deviceId)?.entries;
     if (!shown) return 0;
-    this.seen.add(
-      deviceId,
-      shown.entries.map((entry) => entry.key),
-    );
+    this.seen.add(deviceId, shown.map((entry) => entry.key));
     this.pending.delete(deviceId);
-    return shown.entries.length;
+    return shown.length;
   }
 }
 

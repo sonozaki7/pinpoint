@@ -32,12 +32,12 @@ describe('HTTP API (demo mode)', () => {
     });
   });
 
-  it('answers CORS preflight for any origin', async () => {
+  it('answers CORS preflight for a local simulator', async () => {
     const response = await app.request('/api/health', {
       method: 'OPTIONS',
       headers: { origin: 'http://localhost:5173', 'access-control-request-method': 'GET' },
     });
-    expect(response.headers.get('access-control-allow-origin')).toBe('*');
+    expect(response.headers.get('access-control-allow-origin')).toBe('http://localhost:5173');
   });
 
   it('GET /api/inbox sorts question, plan, failed, report and warms decks', async () => {

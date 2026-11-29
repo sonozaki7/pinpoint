@@ -1,26 +1,36 @@
-import { startReading, pauseReading, tickReading, reviewReadingPoint } from "./reading-flow";
-import { readerSetSpeed } from "./reader";
+import { forgetPendingReview, keepPendingReview, pendingReviews, PENDING_STORAGE_FAILED } from "./pending-review";
+import { reserveWriteAcrossScreens, sameWrite, settleWriteAcrossScreens, writeRecords, WRITE_STORAGE_FAILED, type WriteRecord } from "./write-journal";
+import { confirmationFor, gmailRecipientLines, ReviewRevisions, ReviewCheckError, REVIEW_PROBLEM, sameReviewNotes, verifyReviewSave, waitForReviewSave, type ReviewCheckCode, SAVE_WAIT } from "./review-confirmation";
+import { readGmailSendLock } from "./gmail-send-lock";
+import { isSourceChanged, knownSendError, SEND_TEXT, staleReviewNotice, unconfirmedNotice, writeFailure, isUncertainWriteCode } from "./send-errors";
+import { sameSource } from "./versions";
+import { readNoteHistory, storeNoteHistory } from "./note-history";
+import { startReading, pauseReading, tickReading, openSection, reviewReadingPoint, showOutline, resumeReading, suspendReading, type ReadingSuspension, showDecisions, showSource, toggleReading } from "./reading-flow";
+import { readerLinks, type ReaderLink } from "./reader-markdown";
+import { readerPage } from "./reader";
+import { LivePoll } from "./live-poll";
+import { acceptLive, allowMessageSend, applyMessageFailure, attachReply, closeMessage, deliveryWords, messageHeard, messageNetworkFailure, newReplyId, openLive } from "./thread-flow";
 import "./style.css";
-import type { AppId, InboxItem, ThreadAttention } from "../../../shared/contract";
+import type { AppId, Deck, InboxItem, ReviewDraft, ReviewSendInput, ThreadAttention } from "../../../shared/contract";
 import {
-  APP_VERSION, DEVICE_BUILD, HttpPinpointApi, formatPairCode, isNetworkFailure,
+  ApiFailure, APP_VERSION, DEVICE_BUILD, HttpPinpointApi, formatPairCode, isNetworkFailure,
   normalizePairCode, pairingStatusText, SERVER_IS_CLOUD, SERVER_URL,
   type PinpointApi,
 } from "./api";
 import { MockPinpointApi } from "./mock";
 import {
-  adoptInbox, applyAsk, applyEdit, applyHealth, applyTask, applyVoice, askFailed, beginAsk,
-  beginAskLoading, beginTask, beginTaskTranscribing, cancelCountdown, cancelTask, clearFlash, clearNotes,
+  adoptInbox, applyAsk, applyEdit, applyHealth, applySentenceVoice, applyTask, applyVoice, askFailed, backToInbox, collectDrafts, beginAsk,
+  beginAskLoading, beginTask, beginTaskTranscribing, canAgreeFromInbox, cancelCountdown, cancelTask, clearFlash, clearNotes,
   countdownDue, deckFailed, doubleTap, draftFor, endRecording, finishSend, focusedPoint, initialState,
-  isCatchUp, markLoading, markOffline, markSending, mergeDeck, moveFocus, noteFor, openDeck, press,
-  receiptDue, recordingFailed, recordingOnSurface, recordingTickDelay, resetWorkspace, routineGroupFocused,
+  isCatchUp, markLoading, markOffline, markSending, mergeDeck, moveFocus, openDeck, press,
+  receiptDue, recordingFailed, recordingOnSurface, recordingTickDelay, resetWorkspace, remember, reviewChanged, reviewSendUnconfirmed, routineGroupFocused,
   sendFailed, setFlash, setInboxFocus, setPersona, shouldAcceptSwipe, showReceipt, startCountdown,
-  startInboxCountdown, startMarkSeen, startReview, taskDue, taskFailed, taskHeard, RECEIPT_HOLD_MS,
+  startMarkSeen, startReview, taskDue, taskFailed, taskHeard, RECEIPT_HOLD_MS,
   TASK_HOLD_MS, wearChanged, type Effect, type SamplePersona, type State,
 } from "./model";
-import { MENU, MENU_ICON, pageFor, personaForMenu, type PageModel } from "./display";
-import { getIconsPreference, getSamplePersona, setDeskToken, setIconsPreference, setSamplePersona } from "./device";
-import { keyAction, SHORTCUT_LEGEND } from "../../../shared/controls";
+import { MENU, MENU_ICON, inboxSummaryOf, pageFor, personaForMenu, type PageModel } from "./display";
+import { newDeviceId, getDeskToken, getIconsPreference, getReadingPace, getSamplePersona, setDeskToken, setIconsPreference, setReadingPace, setSamplePersona } from "./device";
+import { ACTIONS, keyAction, SHORTCUT_LEGEND } from "../../../shared/controls";
 import { APP_COLOR, APP_NAME, iconSvg, isIconId, type IconId } from "../../../shared/icons";
 import { appTileNode, gesturesNode, iconNode, leadNode, projectNode } from "./iconhtml";
 import { rasterizeImage } from "./iconpaint";
@@ -31,11 +41,14 @@ import { PcmRecorder, SilenceGate } from "./voice";
 
 const params = new URLSearchParams(location.search);
 const forceMock = params.get("mock") === "1";
+const legacyReview = import.meta.env.DEV && params.get("legacy") === "1";
+// Only explicit offline sample data can take the simulator's canned voice path.
+const threadSample = forceMock && !legacyReview && params.get("workday") !== "1";
 const bootedAt = Date.now();
 
 // ?mock=1 is the website's offline demo; add &sample=1 to also get the sample-only menu entries.
-let api: PinpointApi = new MockPinpointApi({ extended: forceMock, sample: params.get("sample") === "1", workday: params.get("workday") === "1" });
-let state = initialState({ demo: forceMock, loading: true, cloud: SERVER_IS_CLOUD });
+let api: PinpointApi = new MockPinpointApi({ extended: forceMock, sample: params.get("sample") === "1", workday: params.get("workday") === "1", threadFlow: threadSample });
+let state = { ...initialState({ demo: forceMock, loading: true, cloud: SERVER_IS_CLOUD }), legacyReview } as State;
 const recorder = new PcmRecorder();
 const silence = new SilenceGate();
 let hardware: Awaited<ReturnType<typeof connectEven>> | undefined;
@@ -46,10 +59,46 @@ let lastMenuAt = 0;
 /** The menu overlay closing reports a foreground change up to this long after the choice. */
 const MENU_SURFACE_GRACE_MS = 1_500;
 let lastDoubleAt = 0;
+let lastUndoAt = Number.NEGATIVE_INFINITY;
 let lastSwipeAt = Number.NEGATIVE_INFINITY;
 let lastForegroundRefresh = 0;
 let sendInFlight = false;
-let inboxInFlight = false;
+// A reservation belonging to this tab is not an uncertainty to show until
+// its result is known. Other tabs do see it, and cannot reserve the same write.
+const ownWrites = new Set<string>();
+// The native framebuffer can be visible while its companion WebView isn't
+// (including the official simulator). A subsequent visibility event still pauses.
+let nativeOverlay = false;
+let pageBecameHidden = false;
+let visibilityResume: ReadingSuspension | undefined;
+let sampleVoiceTimer: ReturnType<typeof setTimeout> | undefined;
+let voiceEpoch = 0;
+let voiceInFlight = 0;
+let openEpoch = 0;
+let savedWrites = Promise.resolve();
+let scheduledSave: (() => void) | undefined;
+const reviewRevisions = new ReviewRevisions();
+let pendingReviewId: string | undefined;
+let preparingReview = false;
+let reviewSurfaceEpoch = 0;
+type ReviewConfirmation = {
+  deck: Deck;
+  recipient?: string;
+  draft: ReviewDraft;
+  input: ReviewSendInput;
+  notes: State["notes"];
+  seen: State["seen"];
+  started: number;
+  requestKey: string;
+  epoch: number;
+  surfaceEpoch: number;
+};
+let confirmedReview: ReviewConfirmation | undefined;
+let journalScope: string | null = null;
+const livePoll = new LivePoll(pollLive);
+const surfaceVisible = () => !pairInFlight && !unpairInFlight && !nativeOverlay && !pageBecameHidden && (hardware || document.visibilityState !== "hidden") && state.worn !== false && el.menu.hidden;
+let workspaceEpoch = 0;
+let inboxInFlight: number | undefined;
 let resetInFlight = false;
 let pairInFlight = false;
 let unpairInFlight = false;
@@ -87,6 +136,8 @@ const el = {
   iconsButton: document.querySelector<HTMLButtonElement>("#btn-icons")!,
   iconsLabel: document.getElementById("icons-label")!,
   phoneStatus: document.getElementById("phone-status")!,
+  sourceLinks: document.querySelector<HTMLDetailsElement>("#source-links")!,
+  sourceLinkList: document.getElementById("source-link-list")!,
   phoneServer: document.getElementById("phone-server")!,
   phoneVersion: document.getElementById("phone-version")!,
   statusDot: document.getElementById("status-dot")!,
@@ -118,15 +169,121 @@ function livePage(): PageModel {
   return { ...page, menu: [...page.menu, { id: MENU.icons, label }] };
 }
 
+let previousSampleTrace = "";
+function simulatorTrace() {
+  if (!import.meta.env.DEV || !threadSample || params.get("simcheck") !== "1") return;
+  const reading = state.reading?.reader;
+  const page = reading && readerPage(reading);
+  const row = state.inbox[state.inboxFocus];
+  const detail = page?.detail ?? "-";
+  const position = reading ? `${reading.pageIndex + 1}/${reading.document.pages.length}` : "-";
+  const trace = `screen=${state.screen} anchor=${state.reading?.selected ? state.reading.selected.start + "-" + state.reading.selected.end : "-"} page=${position} detail=${detail} focus=${state.screen === "inbox" ? row?.threadId ?? "-" : "-"} notes=${state.notes.length} voice=${state.recordingStartedAt !== null} reply=${Boolean(state.live?.reply)} confirmed=${Boolean(state.live?.confirmed)} message=${state.message?.stage ?? "-"} playing=${Boolean(reading?.playing)} visible=${surfaceVisible()} overlay=${nativeOverlay} hidden=${pageBecameHidden} worn=${state.worn} footer=${pageFor(state, Date.now()).cues?.length ?? 0} editError=${Boolean(state.editResult?.error)}`;
+  if (trace === previousSampleTrace) return;
+  previousSampleTrace = trace;
+  console.info("[pinpoint simulator] " + trace);
+}
+
+let historyLocation: { threadId: string; key: string } | null = null;
+let savedHistory: State["olderDrafts"] | null = null;
+
+async function historyKey(threadId: string): Promise<string | null> {
+  let scope = state.demo ? `mock:${state.persona}` : SERVER_IS_CLOUD ? "cloud-sample" : "local-desk";
+  if (SERVER_IS_CLOUD && !state.demo) {
+    const token = await getDeskToken();
+    if (token) {
+      try {
+        const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token)));
+        scope = "desk:" + Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+      } catch { return null; }
+    }
+  }
+  return `pinpoint.note-history:${scope}:${threadId}`;
+}
+
+function persistOlderNotes() {
+  if (state.olderDrafts === savedHistory || !state.reviewThreadId) return;
+  const threadId = state.reviewThreadId;
+  const entries = state.olderDrafts[threadId];
+  if (!entries?.length) return;
+  if (historyLocation?.threadId === threadId && storeNoteHistory(historyLocation.key, entries)) {
+    savedHistory = state.olderDrafts;
+  } else {
+    // Guard the single remote copy until the older notes are safely retained.
+    state = { ...state, draftCheckFailed: true };
+  }
+}
+
+function writeIssue(error: unknown) {
+  return error instanceof ApiFailure ? { code: error.responseCode, error: error.responseError } : {};
+}
+
+function messageRecord(message: NonNullable<State["message"]>): WriteRecord {
+  return { kind: "message", requestKey: message.requestKey, threadId: message.threadId,
+    input: { ...message.input }, text: message.input.text };
+}
+
+function syncWriteJournal() {
+  const records = writeRecords(journalScope).filter(entry => !ownWrites.has(entry.requestKey)).reverse();
+  const deck = state.deck;
+  const threadId = state.live?.snapshot.threadId ?? deck?.threadId;
+  if (deck && !state.sending) {
+    const displayed = draftFor(state, 0)!;
+    const reviewLocks = records.filter((record): record is Extract<WriteRecord, { kind: "review" }> =>
+      record.kind === "review" && record.threadId === deck.threadId && sameSource(deck, record.draft));
+    const exact = reviewLocks.find(record => sameReviewNotes(displayed.notes, record.draft.notes));
+    // If an unclear send made the provider remove its draft, keep the words for
+    // checking. Never substitute them for different notes visible on this deck.
+    const lock = exact ?? (!displayed.notes.length && !state.pendingReview ? reviewLocks[0] : undefined);
+    state = { ...state, uncertainReview: lock?.draft };
+    if (lock && !exact) state = remember({ ...state, notes: lock.draft.notes, seen: lock.draft.seen });
+  } else if (!deck) state = { ...state, uncertainReview: undefined };
+  const relevant = records.find(entry => entry.kind === "message" && entry.threadId === threadId &&
+    (entry.input.intent !== "approve" || (deck && entry.input.expectedSourceVersion === deck.sourceVersion)));
+  const task = records.find(entry => entry.kind === "task");
+  const approval = records.some(entry => entry.kind === "message" && entry.threadId === threadId &&
+    entry.input.intent === "approve" && entry.input.expectedSourceVersion === deck?.sourceVersion);
+  const remembered = state.screen === "inbox" ? task : relevant;
+  const outboundNotice = remembered ? remembered.notice ?? unconfirmedNotice(state.screen === "inbox" ? null : "t3") : undefined;
+  state = { ...state, uncertainApproval: approval, outboundNotice, outboundWords: remembered?.text };
+  if (!state.sending && state.message?.stage !== "voice" && state.message?.stage !== "error" && state.message) {
+    const locked = records.find(entry => sameWrite(entry, messageRecord(state.message!)));
+    if (locked) {
+      state = messageNetworkFailure(state);
+      if (locked.notice) state = { ...state, message: { ...state.message!, error: locked.notice } };
+    }
+  }
+  if (state.task?.phase === "confirm") {
+    const locked = records.find(entry => sameWrite(entry, { kind: "task", requestKey: "", text: state.task?.text }));
+    if (locked) state = taskFailed({ ...state, task: { ...state.task, phase: "starting" } }, locked.notice ?? unconfirmedNotice(), true);
+  }
+}
+
 function render() {
+  syncWriteJournal();
+  if (state.screen !== "countdown" || state.message) confirmedReview = undefined;
+  else if (state.deck && !state.sending) {
+    if (!confirmedReview) {
+      prepareReviewCountdown();
+      return;
+    }
+    if (!validConfirmation(confirmedReview)) {
+      state = sendFailed(state, "Review changed. Nothing sent.", Date.now());
+      confirmedReview = undefined;
+    }
+  }
+  if (state.flash && state.flash.until <= Date.now()) state = clearFlash(state);
+  persistOlderNotes();
   const page = livePage();
+  simulatorTrace();
   renderBrowser(page);
   void hardware?.render(page);
-  updateButtons();
+  updateButtons(page);
   updateMode();
   updatePhone();
   updateDesk();
   scheduleClock();
+  livePoll.setKey(state.screen === "live" && surfaceVisible() && !state.live?.reply
+    ? state.live?.snapshot.threadId ?? null : null);
 }
 
 function el_(tag: string, className: string, text?: string): HTMLElement {
@@ -152,6 +309,17 @@ function renderBrowser(page: PageModel) {
     setText(el.head, page.subtitle ? `${page.title}\n${page.subtitle}` : page.title);
   }
   setText(el.pane, page.pane ?? page.message ?? "");
+  if (page.body?.length) {
+    el.pane.replaceChildren(...page.body.map(line => {
+      const node = el_("div", "reader-line", line.text);
+      node.dataset.brightness = String(line.brightness);
+      if (line.selected) {
+        node.classList.add("highlight");
+        node.setAttribute("aria-current", "true");
+      }
+      return node;
+    }));
+  }
 
   el.footer.replaceChildren();
   if (visual && visual.gestures.length > 0) el.footer.append(gesturesNode(visual.gestures));
@@ -166,7 +334,7 @@ function renderBrowser(page: PageModel) {
       const row = document.createElement("li");
       row.className = index === state.inboxFocus ? "selected" : "";
       row.setAttribute("aria-label", `${item.title}, ${item.summary}`);
-      row.append(leadNode(info.lead), el_("span", "title", item.title), el_("span", "label", item.summary));
+      row.append(leadNode(info.lead), el_("span", "title", item.title), el_("span", "label", inboxSummaryOf(item, Date.now())));
       row.addEventListener("click", () => {
         state = setInboxFocus(state, index);
         handleInput({ kind: "tap", listIndex: index });
@@ -191,10 +359,10 @@ function renderBrowser(page: PageModel) {
     if (row.label) node.append(el_("span", "label", row.label));
     el.rows.append(node);
   });
-  el.pane.hidden = !(page.pane ?? page.message);
+  el.pane.hidden = !(page.pane ?? page.message ?? page.body?.length);
 }
 
-function updateButtons() {
+function updateButtons(page: PageModel) {
   const record = state.recordingStartedAt !== null;
   const sendRow = state.screen === "review" && state.deck !== null && state.focus >= state.deck.points.length;
   const ask = state.ask;
@@ -240,6 +408,13 @@ function updateButtons() {
         : state.screen === "preview" && state.preview
           ? "Send"
           : state.screen === "inbox" ? "Exit" : "Back");
+  if (["outline", "reader", "source", "sentence", "decision", "message", "live", "older-notes"].includes(state.screen) || state.message) {
+    const gestures = page.visual?.gestures ?? [];
+    for (const [gesture, button] of [["tap", el.tap], ["double", el.double]] as const) {
+      const item = gestures.find(cue => cue.gesture === gesture);
+      setText(word(button), item ? ACTIONS[item.action].name : "Wait");
+    }
+  }
   setText(word(el.menuButton), "Hold menu");
   setText(word(el.wear), state.worn === false ? "Put on" : "Take off");
   el.wear.hidden = DEVICE_BUILD;
@@ -252,7 +427,46 @@ function updateButtons() {
   el.modeLink.href = state.demo ? location.pathname : `${location.pathname}?mock=1`;
 }
 
+let linkDeck: Deck | null = null;
+let linkEntries: ReaderLink[] = [];
+function renderLinkTargets() {
+  if (!el.sourceLinks.open || el.sourceLinks.hidden) {
+    el.sourceLinkList.replaceChildren();
+    return;
+  }
+  el.sourceLinkList.replaceChildren(...linkEntries.flatMap(({ label, target }) => {
+    const labelNode = el_("dt", "", label);
+    const destination = el_("dd", "");
+    let url: URL | undefined;
+    try { url = new URL(target); } catch { /* not a web URL */ }
+    if (url && ["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
+      const link = document.createElement("a");
+      link.textContent = target;
+      link.href = url.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      destination.append(link);
+    } else {
+      // A local path is copyable, but never navigated from the phone or printed on the glasses.
+      destination.textContent = target;
+    }
+    return [labelNode, destination];
+  }));
+}
+
+el.sourceLinks.addEventListener("toggle", renderLinkTargets);
+function updateSourceLinks() {
+  const deck = state.reading?.full ? state.deck : null;
+  if (deck === linkDeck) return;
+  linkDeck = deck;
+  linkEntries = deck?.sourceText ? readerLinks(deck.sourceText) : [];
+  el.sourceLinks.open = false;
+  el.sourceLinks.hidden = linkEntries.length === 0;
+  renderLinkTargets();
+}
+
 function updatePhone() {
+  updateSourceLinks();
   const cloud = state.cloud;
   const serverName = cloud ? "Pinpoint Cloud" : "Local server";
   const workspace = state.workspace === "sample"
@@ -369,22 +583,75 @@ function updateDesk() {
   el.deskStatus.dataset.state = paired ? (state.desk?.online ? "online" : "offline") : "off";
   el.deskForm.hidden = paired;
   el.deskCode.disabled = !available || pairInFlight;
-  el.pairDesk.disabled = !available || pairInFlight;
+  el.pairDesk.disabled = !available || pairInFlight || Boolean(workspaceChangeProblem());
   setText(el.pairDesk, pairInFlight ? "Connecting..." : "Connect");
   el.unpairDesk.hidden = !paired;
-  el.unpairDesk.disabled = unpairInFlight;
+  el.unpairDesk.disabled = unpairInFlight || Boolean(workspaceChangeProblem());
   setText(el.unpairDesk, unpairInFlight ? "Disconnecting..." : "Disconnect");
-  const fallback = !available
+  const fallback = workspaceChangeProblem() ?? (!available
     ? "Pairing works in the Pinpoint Cloud build."
     : paired
       ? "The glasses now show this computer's inbox."
-      : "The code is shown in the desk terminal.";
+      : "The code is shown in the desk terminal.");
   setText(el.deskNote, deskMessage || fallback);
   el.deskNote.dataset.state = deskMessage && !paired ? "error" : "hint";
 }
 
+function workspaceChangeProblem(): string | undefined {
+  if (sendInFlight || state.sending || ownWrites.size) return "Wait for the current send to finish.";
+  if (voiceInFlight || state.transcribing || state.recordingStartedAt !== null) return "Finish the voice note before changing computers.";
+  if (state.pendingReview === "storage") return "Notes aren't saved. Keep this review open.";
+  return undefined;
+}
+
+/** A credential switch must not reuse an old desk's words, timer or late response. */
+async function prepareWorkspaceChange(): Promise<boolean> {
+  suspendThreadActions();
+  ++workspaceEpoch;
+  ++samplePoll;
+  ++openEpoch;
+  clearTimeout(tapTimer);
+  tapTimer = undefined;
+  state = pauseReading(state);
+  discardRecording();
+  state = backToInbox(state);
+  render();
+  flushReviewSave();
+  try {
+    // A queued note PUT still belongs to the old credential. Never rotate the
+    // credential until it finishes; unresolved words already have a local copy.
+    await waitForReviewSave(savedWrites);
+    for (const [threadId, history] of Object.entries(state.olderDrafts)) {
+      if (!history.some(draft => draft.notes.length)) continue;
+      const key = await historyKey(threadId);
+      if (!key || !storeNoteHistory(key, history)) {
+        setDeskMessage("Earlier notes didn't save. Keep this computer connected.");
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    setDeskMessage("Notes are still saving. Wait, then try again.");
+    return false;
+  }
+}
+
+function clearWorkspaceState() {
+  // Reads begun during the pairing wait still used the outgoing credential.
+  ++workspaceEpoch;
+  reviewRevisions.reset();
+  pendingReviewId = undefined;
+  confirmedReview = undefined;
+  historyLocation = null;
+  savedHistory = null;
+  journalScope = null;
+  state = resetWorkspace(state);
+}
+
 async function connectDesk() {
   if (pairInFlight || unpairInFlight) return;
+  const blocked = workspaceChangeProblem();
+  if (blocked) { setDeskMessage(blocked); return; }
   if (!deskAvailable()) {
     setDeskMessage("Pairing works in the Pinpoint Cloud build.");
     return;
@@ -402,12 +669,14 @@ async function connectDesk() {
   pairInFlight = true;
   setDeskMessage("");
   try {
+    if (!await prepareWorkspaceChange()) return;
     const result = await api.pair(formatPairCode(code) ?? code);
     if (!result.ok || !result.token) {
       setDeskMessage(result.error ?? "That code didn't work. Ask your computer for a new one.");
       return;
     }
     await setDeskToken(result.token);
+    clearWorkspaceState();
     el.deskCode.value = "";
     state = {
       ...state,
@@ -433,11 +702,15 @@ async function connectDesk() {
 
 async function disconnectDesk() {
   if (pairInFlight || unpairInFlight) return;
+  const blocked = workspaceChangeProblem();
+  if (blocked) { setDeskMessage(blocked); return; }
   unpairInFlight = true;
   setDeskMessage("");
   try {
+    if (!await prepareWorkspaceChange()) return;
     await api.unpair?.();
     await setDeskToken(null);
+    clearWorkspaceState();
     state = { ...state, desk: null, workspace: "sample" };
     el.deskCode.value = "";
     setDeskMessage("Disconnected. The glasses show the sample workspace again.");
@@ -461,22 +734,205 @@ function updateMode() {
   document.body.dataset.mode = state.demo ? "demo" : "live";
 }
 
-function maybePersist(previous: State, next: State) {
-  if (previous.notes === next.notes && previous.seen === next.seen) return;
-  const draft = draftFor(next, Date.now());
-  if (!draft) return;
+function checkProblem(error: unknown): ReviewCheckCode {
+  if (error instanceof ReviewCheckError) return error.code;
+  if (error instanceof ApiFailure) {
+    if (error.timedOut) return "save_timed_out";
+    if (error.responseCode === "changed") return "version_changed";
+    if (error.responseCode === "client_update_required" || error.responseCode === "desk_update_required") return error.responseCode;
+  }
+  return "save_failed";
+}
+
+function reviewDiagnostic(code: ReviewCheckCode) {
+  console.info(`[pinpoint] review-confirm ${code}`);
+}
+
+function saveProblem(error: unknown): string {
+  const issue = writeIssue(error);
+  return staleReviewNotice(issue, state.reviewApp ?? undefined) ?? knownSendError(issue, state.reviewApp ?? undefined) ?? REVIEW_PROBLEM[checkProblem(error)];
+}
+
+function flushReviewSave() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    void api.putReview(draft).catch((error) => console.warn("[pinpoint] autosave", error));
-  }, 300);
+  saveTimer = undefined;
+  const launch = scheduledSave;
+  scheduledSave = undefined;
+  launch?.();
+}
+
+function keepReviewWords(draft: ReviewDraft): string | undefined {
+  const id = newDeviceId();
+  if (!keepPendingReview(journalScope, draft, id, pendingReviewId)) {
+    state = setFlash({ ...state, pendingReview: "storage" }, PENDING_STORAGE_FAILED, Date.now(), 6_000);
+    return;
+  }
+  pendingReviewId = id;
+  state = { ...state, pendingReview: "saving" };
+  return id;
+}
+
+function finishSavingWords(scope: string | null, id: string) {
+  // The receipt has already matched the exact saved content.
+  const removed = forgetPendingReview(scope, id);
+  if (pendingReviewId === id) {
+    state = { ...state, pendingReview: removed ? undefined : "unsaved" };
+    if (removed) pendingReviewId = undefined;
+  }
+}
+
+function maybePersist(previous: State, next: State, retry = false) {
+  // Reading/highlighting is not a review write. In particular never PUT an
+  // empty review as part of preparing a send.
+  if (!retry && (previous.deck !== next.deck || previous.notes === next.notes)) return;
+  const draft = draftFor(next, Date.now());
+  if (!draft || next.draftCheckFailed || reviewSendUnconfirmed(next) || next.staleReview || next.pendingEdit) return;
+  const scope = journalScope;
+  const id = draft.notes.length ? keepReviewWords(draft) : undefined;
+  if (draft.notes.length && !id) return;
+  if (!draft.sourceVersion) {
+    if (id) state = setFlash({ ...state, pendingReview: "unsaved" }, SEND_TEXT.update, Date.now(), 6_000);
+    return;
+  }
+  const destination = api;
+  const epoch = openEpoch;
+  const ticket = reviewRevisions.begin();
+  clearTimeout(saveTimer);
+  scheduledSave = () => {
+    savedWrites = savedWrites.then(async () => {
+      try {
+        const saved = await destination.putReview(draft);
+        verifyReviewSave(next.deck!, draft, saved);
+        if (!next.demo && next.workspace !== "sample" && !saved.revision) throw new ReviewCheckError("revision_missing");
+        const latest = reviewRevisions.resolve(ticket, saved.revision, undefined, saved);
+        if (id) finishSavingWords(scope, id);
+        if (latest && state.deck === next.deck) render();
+      } catch (error) {
+        const problem = saveProblem(error);
+        if (!reviewRevisions.resolve(ticket, undefined, problem, undefined, checkProblem(error))) return;
+        reviewDiagnostic(checkProblem(error));
+        if (id && pendingReviewId === id) state = setFlash({ ...state, pendingReview: "unsaved" }, problem, Date.now(), 6_000);
+        const stale = problem === SEND_TEXT.draft || problem === SEND_TEXT.output;
+        if (stale && epoch === openEpoch && state.notes.length && state.deck?.threadId === draft.threadId && sameSource(state.deck, draft) && !state.sending) {
+          state = reviewChanged(state, problem, Date.now());
+        }
+        if (epoch === openEpoch && state.deck === next.deck) render();
+      }
+    });
+  };
+  saveTimer = setTimeout(flushReviewSave, 300);
+}
+
+function validConfirmation(confirmation: ReviewConfirmation): boolean {
+  return confirmation.epoch === openEpoch && confirmation.surfaceEpoch === reviewSurfaceEpoch && confirmation.deck === state.deck && confirmation.notes === state.notes &&
+    confirmation.recipient === state.deck?.recipient && confirmation.input.sourceVersion === state.deck?.sourceVersion &&
+    confirmation.seen === state.seen && confirmation.started === state.countdownStartedAt &&
+    confirmation.input.revision === reviewRevisions.current() && !scheduledSave && !state.pendingEdit && !state.staleReview;
+}
+
+function prepareReviewCountdown() {
+  const candidate = state;
+  const deck = candidate.deck!;
+  const epoch = openEpoch;
+  const surfaceEpoch = reviewSurfaceEpoch;
+  // Show the decision, with no ticking timer, while the desk saves the words.
+  state = cancelCountdown(candidate);
+  if (preparingReview) { render(); return; }
+  preparingReview = true;
+  const visible = state;
+  state = setFlash(state, SAVE_WAIT, Date.now(), 15_000);
+  render();
+  void (async () => {
+    try {
+      flushReviewSave();
+      await waitForReviewSave(savedWrites);
+      const unchanged = () => state.deck === deck && openEpoch === epoch && reviewSurfaceEpoch === surfaceEpoch && state.screen === visible.screen &&
+        state.notes === candidate.notes && state.seen === candidate.seen && state.decisionFocus === visible.decisionFocus;
+      if (!unchanged() || !surfaceVisible() || state.staleReview) {
+        reviewDiagnostic("surface_changed");
+        return;
+      }
+      if (reviewRevisions.problem) {
+        reviewDiagnostic(reviewRevisions.problemCode ?? "save_failed");
+        state = setFlash(state, reviewRevisions.problem, Date.now(), 6_000);
+        return;
+      }
+      if (state.pendingReview === "unsaved" || state.pendingReview === "storage") throw new ReviewCheckError("save_failed");
+      if (candidate.pendingEdit || state.pendingEdit) throw new ReviewCheckError("save_timed_out");
+      if (state.draftCheckFailed) throw new ReviewCheckError("review_unreadable");
+      const draft = draftFor(candidate, Date.now())!;
+      if (!draft.sourceVersion) throw new ReviewCheckError("desk_update_required");
+      const requireRevision = !candidate.demo && candidate.workspace !== "sample";
+      if (!draft.notes.length && requireRevision) {
+        if (!api.getReview) throw new ReviewCheckError("review_unreadable");
+        let fresh: ReviewDraft | undefined;
+        await waitForReviewSave(api.getReview(deck.threadId).then(receipt => { fresh = receipt; }));
+        if (!unchanged() || !surfaceVisible()) return;
+        if (!fresh || !Array.isArray(fresh.notes)) throw new ReviewCheckError("review_unreadable");
+        if (fresh.threadId !== deck.threadId || !sameSource(deck, fresh)) throw new ReviewCheckError("version_changed");
+        reviewRevisions.reset(fresh.revision, fresh);
+        if (fresh.notes.length) {
+          state = openDeck(collectDrafts(state, deck, fresh, true), deck, candidate.legacyReview);
+          if (candidate.screen === "decision") state = showDecisions(startReading(state));
+          state = setFlash(state, "Saved notes found. Not sent.", Date.now(), 6_000);
+          return;
+        }
+        verifyReviewSave(deck, draft, fresh);
+      } else if (draft.notes.length || reviewRevisions.hasNoteWrites) {
+        const receipt = reviewRevisions.receipt;
+        if (!receipt) throw new ReviewCheckError("review_unreadable");
+        verifyReviewSave(deck, draft, receipt);
+      }
+      // Do not silently convert a note to an objection at Send time.
+      if (candidate.decisionSend && candidate.reviewApp === "t3" && deck.attention === "plan" &&
+          draft.notes.length && draft.notes.every(note => note.verdict !== "object" && !note.pointId.startsWith("s:"))) {
+        state = setFlash(state, "Make a change note. Nothing sent.", Date.now(), 6_000);
+        return;
+      }
+      const input = confirmationFor(deck, draft, reviewRevisions.current(), requireRevision);
+      if (!input)
+        throw new ReviewCheckError("revision_missing");
+      if (candidate.reviewApp === "gmail" && (!input.sourceVersion || !gmailRecipientLines(deck.recipient).length)) {
+        state = setFlash(state, SEND_TEXT.gmail, Date.now(), 6_000);
+        return;
+      }
+      if (!unchanged() || !surfaceVisible()) return;
+      const started = Date.now();
+      confirmedReview = { deck, recipient: deck.recipient, draft, input: Object.freeze(input), notes: candidate.notes, seen: candidate.seen, started, requestKey: newDeviceId(), epoch, surfaceEpoch };
+      state = { ...state, screen: "countdown", focus: candidate.focus, decisionSend: candidate.decisionSend,
+        countdownStartedAt: started, flash: null };
+    } catch (error) {
+      reviewDiagnostic(checkProblem(error));
+      if (openEpoch === epoch && state.deck === deck && state.screen === visible.screen) {
+        state = setFlash(state, saveProblem(error), Date.now(), 6_000);
+      }
+    } finally {
+      preparingReview = false;
+      if (state.flash?.text === SAVE_WAIT) state = clearFlash(state);
+      render();
+    }
+  })();
 }
 
 function scheduleClock() {
   clearTimeout(clockTimer);
   const now = Date.now();
-  if (state.screen === "reader" && state.reading?.reader.playing && state.reading.reader.nextAt !== null) {
-    const due=state.reading.reader.nextAt;
-    clockTimer=setTimeout(()=>{state=tickReading(state,Date.now());render();},Math.max(50,due-now));
+  if (state.screen === "outline" && surfaceVisible() && state.reading?.outlineUntil != null) {
+    const due = state.reading.outlineUntil;
+    clockTimer = setTimeout(() => {
+      if (surfaceVisible()) state = openSection(state, Date.now(), true);
+      render();
+    }, Math.max(20, due - now));
+    return;
+  }
+  if (state.screen === "reader" && surfaceVisible() && state.reading?.reader.playing && state.reading.reader.nextAt !== null) {
+    const due = state.reading.reader.nextAt;
+    const footerAt = state.reading.controlsUntil;
+    const next = footerAt !== null && footerAt > now ? Math.min(footerAt, due) : due;
+    clockTimer = setTimeout(() => {
+      if (surfaceVisible()) state = tickReading(state, Date.now());
+      render();
+    }, Math.max(20, next - now));
     return;
   }
   if (state.recordingStartedAt !== null) {
@@ -491,7 +947,8 @@ function scheduleClock() {
   if (state.screen === "countdown" && state.countdownStartedAt !== null) {
     // One pane update per second, then the send itself. A tap cancels first.
     if (countdownDue(state, now)) {
-      void sendReview();
+      if (state.message) void sendThreadMessage();
+      else void sendReview();
       return;
     }
     const elapsed = now - state.countdownStartedAt;
@@ -523,7 +980,13 @@ function scheduleClock() {
   }
 }
 
-function handleInput(input: Input) {
+function handleInput(input: Input, fromGlasses = false) {
+  // A gesture delivered by the active SDK capture box proves the native
+  // display just accepted input, even if the companion window is still hidden.
+  if (fromGlasses && !nativeOverlay && ["tap", "double", "up", "down"].includes(input.kind)) {
+    pageBecameHidden = false;
+    visibilityResume = undefined;
+  }
   if (input.kind === "audio") {
     if (state.recordingStartedAt !== null) {
       recorder.push(input.pcm);
@@ -538,7 +1001,10 @@ function handleInput(input: Input) {
     clearTimeout(tapTimer);
     tapTimer = undefined;
     const wasPlaying = state.reading?.reader.playing;
-    state = pauseReading(state);
+    if (input.phase === "start") {
+      state = pauseReading(state);
+      if (livePage().menu.length) livePoll.setKey(null);
+    }
     if (wasPlaying) render();
     console.info(`[pinpoint] hold ${input.phase}`);
     return;
@@ -550,17 +1016,29 @@ function handleInput(input: Input) {
     return;
   }
   if (input.kind === "exit") {
+    nativeOverlay = true;
+    livePoll.setKey(null);
     state=pauseReading(state);
     console.info(`[pinpoint] exit reason=${input.reason} abnormal=${input.abnormal}`);
     clearTimeout(tapTimer);
     tapTimer = undefined;
     recorder.stop();
     void hardware?.mic(false);
+    suspendThreadActions();
     state = endRecording(state);
+    clearTimeout(clockTimer);
+    discardRecording();
     return;
   }
   if (input.kind === "surface") {
-    state=pauseReading(state);
+    // The host reports ENTER when a foreground overlay appears (menu/exit
+    // dialog), and EXIT when that overlay gives the display back to Pinpoint.
+    nativeOverlay = input.enter;
+    visibilityResume = undefined;
+    // A deliberate Resume/Pace choice takes effect after the menu closes.
+    // Without such a choice the earlier ENTER event has already paused reading.
+    if (input.enter || Date.now() - lastMenuAt >= MENU_SURFACE_GRACE_MS) state = pauseReading(state);
+    if (input.enter) suspendThreadActions();
     // Opening or closing the menu or the exit dialog also delivers a foreground
     // event; a queued tap must not land under that overlay.
     clearTimeout(tapTimer);
@@ -572,7 +1050,7 @@ function handleInput(input: Input) {
       render();
       return;
     }
-    if (input.enter) {
+    if (!input.enter) {
       onForeground();
     } else if (abortRecording("Recording stopped")) {
       console.info("[pinpoint] recording stopped by background");
@@ -609,11 +1087,19 @@ function handleInput(input: Input) {
     }
     return;
   }
+  if (input.kind === "tap" && state.screen === "countdown" && !state.sending) {
+    // Unlike other taps, Undo is unambiguous and must work during the last 260ms.
+    clearTimeout(tapTimer);
+    tapTimer = undefined;
+    lastUndoAt = performance.now();
+    void dispatch("tap");
+    return;
+  }
   if (input.kind === "double") {
     clearTimeout(tapTimer);
     tapTimer = undefined;
     const now = performance.now();
-    if (now - lastDoubleAt < 350) return;
+    if (now - lastDoubleAt < 350 || now - lastUndoAt < 350) return;
     lastDoubleAt = now;
     dispatch("double");
     return;
@@ -626,16 +1112,20 @@ function handleInput(input: Input) {
   render();
   clearTimeout(tapTimer);
   const tappedIndex = input.fromList ? input.listIndex : undefined;
+  const tapScreen = state.screen;
+  const tapRun = state.live?.snapshot.runId;
+  const tapReply = state.live?.reply;
   tapTimer = setTimeout(() => {
     tapTimer = undefined;
-    dispatch("tap", tappedIndex);
+    if (state.screen === tapScreen && state.live?.snapshot.runId === tapRun && state.live?.reply === tapReply) void dispatch("tap", tappedIndex);
   }, 260);
 }
 
 async function dispatch(kind: "tap" | "double", listIndex?: number) {
   const before = state;
-  const result = kind === "tap" ? press(state, Date.now(), listIndex) : doubleTap(state);
+  const result = kind === "tap" ? press(state, Date.now(), listIndex) : doubleTap(state, Date.now());
   state = result.state;
+  if (before.screen === "countdown" && state.screen !== "countdown" && !before.sending) ++reviewSurfaceEpoch;
   if (before.screen !== state.screen) {
     console.info(`[pinpoint] screen ${before.screen}->${state.screen}`);
   }
@@ -645,6 +1135,7 @@ async function dispatch(kind: "tap" | "double", listIndex?: number) {
   maybePersist(before, state);
   render();
   if (result.effect) await runEffect(result.effect);
+  if (!legacyReview && before.screen !== "inbox" && state.screen === "inbox") void loadInbox(true);
 }
 
 async function runEffect(effect: Effect) {
@@ -659,6 +1150,9 @@ async function runEffect(effect: Effect) {
       break;
     case "open":
       await openThread(effect.index);
+      break;
+    case "read-reply":
+      await openFreshReply(effect.deck);
       break;
     case "send":
       await sendReview();
@@ -698,6 +1192,7 @@ async function applyWear(worn: boolean) {
   const before = state;
   const result = wearChanged(state, worn);
   state = result.state;
+  if (!worn) suspendThreadActions();
   console.info(`[pinpoint] wear=${worn ? "on" : "off"}${before.screen !== state.screen ? ` screen ${before.screen}->${state.screen}` : ""}`);
   maybePersist(before, state);
   render();
@@ -742,14 +1237,16 @@ function shortUnreachable(): string {
 }
 
 async function loadInbox(silent: boolean) {
-  if (inboxInFlight) return;
-  inboxInFlight = true;
+  const epoch = workspaceEpoch;
+  if (inboxInFlight === epoch) return;
+  inboxInFlight = epoch;
   try {
     if (!silent) {
       state = markLoading(state);
       render();
     }
     const [inboxResult, healthResult] = await Promise.allSettled([api.inbox(), api.health()]);
+    if (epoch !== workspaceEpoch) return;
     if (inboxResult.status === "fulfilled") {
       state = adoptInbox(state, inboxResult.value.items, {
         demo: api.mode === "demo",
@@ -757,6 +1254,9 @@ async function loadInbox(silent: boolean) {
         status: inboxResult.value.status ?? null,
       });
       if (healthResult.status === "fulfilled") state = applyHealth(state, healthResult.value);
+      const scope = await historyKey("send-journal-v1");
+      if (epoch !== workspaceEpoch) return;
+      journalScope = scope;
     } else {
       console.warn("[pinpoint] inbox", inboxResult.reason);
       if (healthResult.status === "fulfilled") state = applyHealth(state, healthResult.value);
@@ -764,7 +1264,7 @@ async function loadInbox(silent: boolean) {
     }
     render();
   } finally {
-    inboxInFlight = false;
+    if (inboxInFlight === epoch) inboxInFlight = undefined;
   }
   if (state.screen === "inbox") {
     console.info(`[pinpoint] screen=inbox items=${state.inbox.length}${state.demo ? " demo" : ""}`);
@@ -775,8 +1275,8 @@ async function loadInbox(silent: boolean) {
 
 async function boot() {
   console.info(`[pinpoint] server=${forceMock ? "mock" : SERVER_URL}`);
-  const persona = await getSamplePersona();
-  state = { ...state, persona };
+  const [persona, readingWpm] = await Promise.all([getSamplePersona(), getReadingPace()]);
+  state = { ...state, persona, readingWpm };
   if (!forceMock) {
     api = new HttpPinpointApi(SERVER_URL, { sample: persona });
     await loadInbox(false);
@@ -785,6 +1285,7 @@ async function boot() {
     const [result, health] = await Promise.all([api.inbox(), api.health()]);
     state = adoptInbox(state, result.items, { demo: true, offline: false, status: result.status ?? null });
     state = applyHealth(state, health);
+    journalScope = await historyKey("send-journal-v1");
     render();
   }
   console.info(`[pinpoint] mode=${state.demo ? "demo" : "live"} screen=inbox items=${state.inbox.length}`);
@@ -812,33 +1313,212 @@ async function retryDeck() {
     pointCount: 0,
     draftNotes: 0,
   } satisfies InboxItem;
-  await openThreadItem(item);
+  const previous = state.staleReview && state.deck ? state.deck : undefined;
+  await openThreadItem(item, undefined, previous);
 }
 
-async function openThreadItem(item: InboxItem) {
+async function pollLive(threadId: string, signal: AbortSignal) {
+  try {
+    const snapshot = await api.live?.(threadId, signal);
+    if (!snapshot) throw new Error("Live is not available");
+    if (signal.aborted) return;
+    state = acceptLive(state, snapshot);
+    render();
+    const view = state.live;
+    if (!view || state.screen !== "live" || signal.aborted) return;
+    const expected = newReplyId(view);
+    if (expected && !view.reply) {
+      const deck = await api.deck(threadId, signal);
+      if (!signal.aborted && !("pending" in deck)) {
+        state = attachReply(state, deck);
+        render();
+      }
+    }
+  } catch {
+    if (signal.aborted || state.screen !== "live" || state.live?.snapshot.threadId !== threadId) return;
+    state = { ...state, live: { ...state.live, error: "Live update unavailable" } };
+    render();
+  }
+}
+
+function threadRow(threadId: string): InboxItem {
+  const known = state.inbox.find(item => item.threadId === threadId);
+  const fallback: InboxItem = { threadId, title: state.deck?.title ?? state.reviewTitle ?? "Thread", project: "",
+    attention: state.deck?.attention ?? "report", summary: "", updatedAt: new Date().toISOString(),
+    deckReady: false, pointCount: 0, draftNotes: 0, app: "t3" };
+  return known ?? fallback;
+}
+
+async function openFreshReply(deck: Deck) {
+  // A confirmed finished run can still have an older working row in the inbox.
+  // Don't hide the decision for the newly loaded assistant answer based on that row.
+  state = { ...state, inbox: state.inbox.map(item => item.threadId === deck.threadId
+    ? { ...item, kind: "review", runId: undefined, startedAt: undefined, attention: deck.attention }
+    : item) };
+  await openThreadItem({ ...threadRow(deck.threadId), kind: "review" }, undefined, undefined, deck);
+}
+
+async function sendThreadMessage() {
+  const now = Date.now();
+  const message = state.message;
+  if (!message || sendInFlight || state.sending) return;
+  if (!surfaceVisible() || !allowMessageSend(state, now)) {
+    if (message.input.intent === "approve" && surfaceVisible()) {
+      const busy = state.inbox.some(row => row.threadId === message.threadId && row.kind === "working");
+      state = applyMessageFailure(state, { ok: false, threadId: message.threadId,
+        error: busy ? SEND_TEXT.busy : "Approval changed. Nothing sent.", code: "not_allowed" }, now);
+    } else state = cancelCountdown(state);
+    render();
+    return;
+  }
+  sendInFlight = true;
+  const record = messageRecord(message);
+  const scope = journalScope;
+  const surface = reviewSurfaceEpoch;
+  const epoch = openEpoch;
+  const started = state.countdownStartedAt;
+  const destination = api;
+  let dispatched = false;
+  const sameAttempt = () => openEpoch === epoch && state.message?.requestKey === message.requestKey &&
+    state.countdownStartedAt === started && state.screen === "countdown";
+  const liveAttempt = () => sameAttempt() && surface === reviewSurfaceEpoch && surfaceVisible() &&
+    allowMessageSend(state, Date.now());
+  const dispatchNow = () => {
+    if (!liveAttempt()) return false;
+    dispatched = true;
+    state = markSending({ ...state, message: { ...message, attempts: message.attempts + 1 } });
+    queueMicrotask(render);
+    return true;
+  };
+  ownWrites.add(record.requestKey);
+  try {
+    const reservation = await reserveWriteAcrossScreens(scope, record);
+    if (reservation === "reserved" && (!liveAttempt() || !destination.message)) {
+      await settleWriteAcrossScreens(scope, record);
+      return;
+    }
+    if (!liveAttempt()) return;
+    if (reservation !== "reserved") {
+      state = messageNetworkFailure(state);
+      if (reservation === "unavailable") state = { ...state, message: { ...state.message!, error: WRITE_STORAGE_FAILED } };
+      return;
+    }
+    if (destination.mode === "demo" && !dispatchNow()) {
+      await settleWriteAcrossScreens(scope, record);
+      return;
+    }
+    const result = await destination.message!(message.threadId, message.input, message.requestKey, dispatchNow);
+    const failure = !result.ok || isUncertainWriteCode(result.code) ? writeFailure(result, "t3") : undefined;
+    await settleWriteAcrossScreens(scope, record, failure?.uncertain ? failure.notice : result.ok && !result.mode ? SEND_TEXT.acceptedNoMode : undefined);
+    if (!sameAttempt()) return;
+    if (failure?.uncertain) { state = messageNetworkFailure(state); return; }
+    if (!result.ok) {
+      if (isSourceChanged(result) && message.input.intent === "approve") {
+        state = closeMessage(state);
+        await openThreadItem({ ...threadRow(message.threadId), kind: "review" }, "New output. Read it first.", { sourceMessageId: message.input.expectedMessageId, sourceVersion: message.input.expectedSourceVersion });
+      } else {
+        state = applyMessageFailure(state, result, Date.now());
+      }
+      return;
+    }
+    const lastMessage = state.live?.baseline ?? state.live?.snapshot.latestMessageId;
+    const live = openLive(state, threadRow(message.threadId), deliveryWords(result, message.input.intent), lastMessage);
+    state = result.mode ? live : applyMessageFailure({ ...live, message: { ...message, returnTo: "live" } },
+      { ok: true, threadId: message.threadId }, Date.now());
+  } catch (error) {
+    if (!dispatched) {
+      await settleWriteAcrossScreens(scope, record);
+      if (sameAttempt() && liveAttempt()) state = applyMessageFailure(state,
+        { ok: false, threadId: message.threadId, code: "not_allowed", error: "Couldn't connect. Nothing sent." }, Date.now());
+      return;
+    }
+    const failure = writeFailure(writeIssue(error), "t3");
+    await settleWriteAcrossScreens(scope, record, failure.uncertain ? failure.notice : undefined);
+    if (sameAttempt()) {
+      state = messageNetworkFailure(state);
+      if (!failure.uncertain && state.message) state = { ...state, message: { ...state.message, error: failure.notice } };
+    }
+  } finally {
+    ownWrites.delete(record.requestKey);
+    sendInFlight = false;
+    render();
+  }
+}
+
+async function openThreadItem(item: InboxItem, notice?: string, previousVersion?: { sourceMessageId?: string; sourceVersion?: string }, knownDeck?: Deck) {
+  flushReviewSave();
+  const request = ++openEpoch;
+  journalScope = await historyKey("send-journal-v1");
+  if (request !== openEpoch) return;
+  reviewRevisions.reset();
+  pendingReviewId = undefined;
+  state = { ...state, pendingReview: undefined };
+  if (item.kind === "working") {
+    state = openLive(state, item);
+    render();
+    return;
+  }
   state = startReview(state, item);
+  historyLocation = null;
+  if (notice) state = setFlash(state, notice, Date.now(), DECK_WAIT_MS);
   render();
   console.info(`[pinpoint] opening=${item.threadId}`);
   const deadline = Date.now() + DECK_WAIT_MS;
   while (Date.now() < deadline) {
     try {
-      const result = await api.deck(item.threadId);
-      if (state.loadingThreadId !== item.threadId) return;
-      if ("pending" in result) {
-        await sleep(700);
+      const result = knownDeck ?? await api.deck(item.threadId);
+      if (state.loadingThreadId !== item.threadId || request !== openEpoch) return;
+      if ("pending" in result || (previousVersion && sameSource(result, previousVersion))) {
+        await sleep(900);
         continue;
       }
+      if (item.kind !== "catch-up") {
+        const [draft, key] = await Promise.all([
+          savedWrites.then(() => api.getReview?.(item.threadId)).catch(() => null),
+          historyKey(item.threadId),
+        ]);
+        if (state.loadingThreadId !== item.threadId || request !== openEpoch) return;
+        historyLocation = key ? { threadId: item.threadId, key } : null;
+        const local = state.olderDrafts[item.threadId];
+        if (!local && key) {
+          const saved = readNoteHistory(key);
+          if (saved.length) state = { ...state, olderDrafts: { ...state.olderDrafts, [item.threadId]: saved } };
+        }
+        const lock = item.app === "gmail" && key ? readGmailSendLock(key, result) : undefined;
+        // Archive old remote notes even when a durable lock supplies the current ones.
+        state = collectDrafts(state, result, draft ?? undefined, Boolean(draft));
+        const pending = pendingReviews(journalScope).filter(record => record.draft.threadId === item.threadId);
+        for (const record of pending.filter(record => !sameSource(result, record.draft))) {
+          state = collectDrafts(state, result, { ...record.draft, seen: [], pending: true });
+        }
+        const latest = pending.filter(record => sameSource(result, record.draft)).at(-1);
+        if (latest) {
+          pendingReviewId = latest.id;
+          state = collectDrafts({ ...state, pendingReview: "unsaved" }, result,
+            { ...latest.draft, seen: [] }, true);
+        }
+        const selected = state.drafts[item.threadId];
+        if (draft && sameSource(result, draft)) {
+          try {
+            verifyReviewSave(result, { ...draft, notes: selected?.notes ?? [] }, draft);
+            reviewRevisions.reset(draft.revision, draft);
+          } catch { /* Local words aren't yet confirmed by the desk. */ }
+        }
+        if (lock) state = collectDrafts(state, result, lock);
+        if ((draft === null && !legacyReview) || (item.app === "gmail" && !key)) state = { ...state, draftCheckFailed: true };
+      }
       const before = state;
-      state = openDeck(state, result);
-      if ((state.screen === "review" || state.screen === "options") && (params.get("workday") === "1" || params.get("readfirst") === "1")) state = startReading(state);
-      maybePersist(before, state);
+      state = openDeck(state, result, legacyReview);
+      if (!legacyReview || notice) state = startReading(state, true, surfaceVisible() ? Date.now() : undefined, !notice);
+      if (notice) state = setFlash(state, notice, Date.now(), 4_500);
+      if (legacyReview) maybePersist(before, state);
       render();
-      console.info(`[pinpoint] screen=review thread=${result.threadId} focus=${state.focus + 1} points=${result.points.length}`);
-      console.info(`[pinpoint] review-header="${pageFor(state, Date.now()).title}"`);
+      if (legacyReview) console.info(`[pinpoint] screen=review thread=${result.threadId} focus=${state.focus + 1} points=${result.points.length}`);
+      if (legacyReview) console.info(`[pinpoint] review-header="${pageFor(state, Date.now()).title}"`);
       return;
     } catch (error) {
       console.warn("[pinpoint] deck", error);
-      if (state.loadingThreadId !== item.threadId) return;
+      if (state.loadingThreadId !== item.threadId || request !== openEpoch) return;
       state = deckFailed(
         state,
         isNetworkFailure(error) ? shortUnreachable() : "Could not load points. Tap to retry.",
@@ -848,7 +1528,7 @@ async function openThreadItem(item: InboxItem) {
       return;
     }
   }
-  if (state.loadingThreadId === item.threadId) {
+  if (state.loadingThreadId === item.threadId && request === openEpoch) {
     state = deckFailed(state, "Still building. Tap to retry.", Date.now());
     render();
   }
@@ -858,8 +1538,13 @@ async function startRecording() {
   if (state.recordingStartedAt === null) return;
   recorder.start();
   silence.reset();
+  ++voiceEpoch;
+  clearTimeout(sampleVoiceTimer);
+  if (threadSample && (state.screen === "sentence" || state.screen === "message")) {
+    sampleVoiceTimer = setTimeout(() => void stopRecording(), 1_550);
+  }
   console.info(`[pinpoint] recording point=${focusedPoint(state)?.id ?? "none"}`);
-  const ok = await hardware?.mic(true);
+  const ok = threadSample && (state.screen === "sentence" || state.screen === "message") ? true : await hardware?.mic(true);
   if (ok === false) {
     recorder.stop();
     state = recordingFailed(state, "Mic unavailable. Tap to retry.", Date.now());
@@ -868,68 +1553,138 @@ async function startRecording() {
 }
 
 function discardRecording() {
+  ++voiceEpoch;
+  clearTimeout(sampleVoiceTimer);
   recorder.stop();
   void hardware?.mic(false);
   console.info("[pinpoint] recording discarded");
 }
 
+async function archiveFinishedVoice(original: State, captured: State, key: Promise<string | null>, scope: string | null) {
+  const deck = original.deck;
+  if (!deck) return;
+  const draft = draftFor(captured, Date.now());
+  const changed = draft?.notes.filter(note => !original.notes.includes(note));
+  if (!draft || !changed?.length) return;
+  const location = await key;
+  const local = journalScope === scope ? state.olderDrafts[deck.threadId] ?? [] : [];
+  const disk = location ? readNoteHistory(location) : [];
+  const history = [...new Map([...disk, ...local].map(item => [JSON.stringify(item), item])).values(),
+    { sourceMessageId: draft.sourceMessageId, sourceVersion: draft.sourceVersion, notes: changed, seen: [] }];
+  if (location) storeNoteHistory(location, history);
+  if (journalScope !== scope) return; // Kept only in its original workspace, never in the newly paired desk.
+  state = { ...state, olderDrafts: { ...state.olderDrafts, [deck.threadId]: history } };
+  state = setFlash(state, "Note kept on the older version.", Date.now(), 6_000);
+}
+
 async function stopRecording() {
   if (state.recordingStartedAt === null) return;
-  const asking = state.asking;
-  const tasking = state.task?.phase === "recording";
-  const point = asking || tasking ? undefined : focusedPoint(state);
-  const threadId = state.deck?.threadId;
-  state = endRecording(state);
-  // No silent waits: transcription can take a moment on the live server.
-  state = tasking
-    ? beginTaskTranscribing(state)
-    : asking
-      ? beginAskLoading(state)
-      : setFlash(state, "Working...", Date.now(), 60_000);
-  render();
-  await hardware?.mic(false);
-  const pcm = recorder.stop();
-  console.info(`[pinpoint] voice pcm-bytes=${pcm.length}${asking ? " ask" : tasking ? " task" : ""}`);
-  const before = state;
+  ++voiceInFlight;
   try {
-    const purpose = tasking ? "task" : asking ? "ask" : "note";
-    const { text, verdict } = await api.voice(
-      pcm,
-      point && threadId ? { threadId, pointId: point.id } : threadId ? { threadId } : undefined,
-      purpose,
-    );
-    if (tasking) {
-      // A double-tap while transcribing cancelled the task; drop the late words.
-      if (state.task?.phase !== "transcribing") return;
-      state = taskHeard(state, text, Date.now());
-      console.info(`[pinpoint] task heard="${text}"`);
+    clearTimeout(sampleVoiceTimer);
+    const pcm = recorder.stop();
+    const original = state;
+    const surfaceEpoch = reviewSurfaceEpoch;
+    const noteScope = original.deck ? historyKey(original.deck.threadId) : Promise.resolve(null);
+    const originalJournalScope = journalScope;
+    if (state.screen === "sentence" || state.screen === "message") {
+      const epoch = voiceEpoch;
+      const recordingState = state;
+      const threadId = state.message?.threadId ?? state.deck?.threadId;
+      const sentence = state.reading?.selected;
+      const intent = state.message?.input.intent;
+      const purpose = intent === "steer" || intent === "reply" ? intent : "note";
+      state = { ...state, recordingStartedAt: null, transcribing: true, flash: null };
+      render();
+      try {
+        if (!threadSample) await hardware?.mic(false);
+        const { text } = await api.voice(pcm, threadId ? { threadId, pointId: sentence?.pointId } : undefined, purpose);
+        const target = state.transcribing && epoch === voiceEpoch && state.screen === recordingState.screen &&
+          (purpose === "note" ? state.deck?.threadId === recordingState.deck?.threadId && state.deck && recordingState.deck &&
+            sameSource(state.deck, recordingState.deck) &&
+            state.reading?.selected?.pointId === sentence?.pointId && state.reading?.selected?.quote === sentence?.quote
+            : state.message?.requestKey === recordingState.message?.requestKey);
+        if (!target) {
+          if (purpose === "note") await archiveFinishedVoice(recordingState, applySentenceVoice({
+            ...recordingState, recordingStartedAt: null, transcribing: true, draftCheckFailed: false }, text, Date.now()), noteScope, originalJournalScope);
+          render();
+          return;
+        }
+        const before = state;
+        state = purpose === "note" ? applySentenceVoice(state, text, Date.now()) :
+          messageHeard(state, text, Date.now(), surfaceEpoch === reviewSurfaceEpoch && surfaceVisible());
+        if (state.pendingEdit) await applyPendingEdit();
+        else maybePersist(before, state);
+      } catch {
+        if (epoch !== voiceEpoch || !state.transcribing) return;
+        state = setFlash(state.screen === "message" ? closeMessage(state) : { ...state, transcribing: false }, "Voice failed. Try again.", Date.now());
+      }
       render();
       return;
     }
-    if (asking) {
-      await answerQuestion(threadId, text);
-      return;
+    const asking = state.asking;
+    const tasking = state.task?.phase === "recording";
+    const point = asking || tasking ? undefined : focusedPoint(state);
+    const threadId = state.deck?.threadId;
+    state = endRecording(state);
+    // No silent waits: transcription can take a moment on the live server.
+    state = tasking
+      ? beginTaskTranscribing(state)
+      : asking
+        ? beginAskLoading(state)
+        : setFlash({ ...state, transcribing: true }, "Working...", Date.now(), 60_000);
+    render();
+    await hardware?.mic(false);
+    console.info(`[pinpoint] voice pcm-bytes=${pcm.length}${asking ? " ask" : tasking ? " task" : ""}`);
+    const before = state;
+    try {
+      const purpose = tasking ? "task" : asking ? "ask" : "note";
+      const { text, verdict } = await api.voice(
+        pcm,
+        point && threadId ? { threadId, pointId: point.id } : threadId ? { threadId } : undefined,
+        purpose,
+      );
+      if (tasking) {
+        // A double-tap while transcribing cancelled the task; drop the late words.
+        if (state.task?.phase !== "transcribing") return;
+        state = taskHeard(state, text, Date.now());
+        console.info("[pinpoint] task transcript ready");
+        render();
+        return;
+      }
+      if (asking) {
+        await answerQuestion(threadId, text);
+        return;
+      }
+      if (!state.deck || !original.deck || state.deck.threadId !== original.deck.threadId || !sameSource(state.deck, original.deck) ||
+          focusedPoint(state)?.id !== point?.id || state.screen !== original.screen) {
+        state = { ...state, transcribing: false };
+        await archiveFinishedVoice(original, applyVoice(original, text, Date.now(), verdict), noteScope, originalJournalScope);
+        render();
+        return;
+      }
+      state = applyVoice({ ...state, transcribing: false }, text, Date.now(), verdict);
+      if (!state.pendingEdit) maybePersist(before, state);
+      if (state.pendingEdit) await applyPendingEdit();
+      console.info(`[pinpoint] review-header="${pageFor(state, Date.now()).title}"`);
+    } catch (error) {
+      console.warn("[pinpoint] voice", error);
+      const message = isNetworkFailure(error)
+        ? (state.cloud ? "Can't reach Pinpoint Cloud. Try again." : "Can't reach the local server. Try again.")
+        : "Voice failed. Try again.";
+      if (tasking) {
+        if (state.task?.phase === "transcribing") state = setFlash(cancelTask(state), message, Date.now());
+      } else if (asking) {
+        state = askFailed(state, message, Date.now());
+      } else {
+        state = setFlash(state, message, Date.now());
+      }
     }
-    state = applyVoice(state, text, Date.now(), verdict);
-    maybePersist(before, state);
-    const noted = point ? noteFor(state, point.id) : undefined;
-    console.info(`[pinpoint] note=${point?.id ?? "none"} verdict=${noted?.verdict ?? "none"} text="${text}"`);
-    if (state.pendingEdit) await applyPendingEdit();
-    console.info(`[pinpoint] review-header="${pageFor(state, Date.now()).title}"`);
-  } catch (error) {
-    console.warn("[pinpoint] voice", error);
-    const message = isNetworkFailure(error)
-      ? (state.cloud ? "Can't reach Pinpoint Cloud. Try again." : "Can't reach the local server. Try again.")
-      : "Voice failed. Try again.";
-    if (tasking) {
-      if (state.task?.phase === "transcribing") state = setFlash(cancelTask(state), message, Date.now());
-    } else if (asking) {
-      state = askFailed(state, message, Date.now());
-    } else {
-      state = setFlash(state, message, Date.now());
-    }
+    render();
+  } finally {
+    --voiceInFlight;
+    updateDesk();
   }
-  render();
 }
 
 /** The spoken question goes to POST /api/ask; its answer stays above the review. */
@@ -964,26 +1719,46 @@ async function answerQuestion(threadId: string | undefined, question: string) {
 
 /** One tap on "Start": POST /api/task, then say which agent took it. */
 async function startTask() {
-  const text = state.task?.text;
+  const task = state.task;
+  const text = task?.text;
+  const destination = api;
   if (!text) return;
-  if (!api.task) {
+  if (!destination.task) {
     state = taskFailed(state, "New task is not available here.");
     render();
     return;
   }
+  const record: WriteRecord = { kind: "task", requestKey: newDeviceId(), text };
+  const scope = journalScope;
+  const surface = reviewSurfaceEpoch;
+  const stillHere = () => state.screen === "task" && state.task === task;
+  let dispatched = false;
+  const ready = () => surface === reviewSurfaceEpoch && surfaceVisible() && stillHere();
+  const dispatchNow = () => { if (!ready()) return false; dispatched = true; return true; };
+  ownWrites.add(record.requestKey);
   try {
-    const result = await api.task(text);
-    if (state.task?.phase !== "starting") return;
-    state = applyTask(state, result, Date.now());
-    console.info(`[pinpoint] task ok=${result.ok} agent=${result.agent ?? "none"} title="${result.title ?? ""}"`);
+    const reservation = await reserveWriteAcrossScreens(scope, record);
+    if (!ready()) {
+      if (reservation === "reserved") await settleWriteAcrossScreens(scope, record);
+      if (stillHere()) state = taskFailed(state, "Nothing sent.");
+    } else if (reservation !== "reserved") {
+      state = taskFailed(state, reservation === "duplicate" ? unconfirmedNotice() : WRITE_STORAGE_FAILED, true);
+    } else {
+      if (destination.mode === "demo") dispatchNow();
+      const result = await destination.task(text, record.requestKey, dispatchNow);
+      const failure = result?.ok === true && typeof result.threadId === "string" && result.threadId.trim() &&
+        !isUncertainWriteCode((result as { code?: string }).code) ? undefined : writeFailure(result ?? {});
+      await settleWriteAcrossScreens(scope, record, failure?.uncertain ? failure.notice : undefined);
+      if (stillHere()) state = failure ? taskFailed(state, failure.notice, failure.uncertain) : applyTask(state, result, Date.now());
+    }
   } catch (error) {
-    console.warn("[pinpoint] task", error);
-    state = taskFailed(
-      state,
-      isNetworkFailure(error) ? shortUnreachable() : "Couldn't start it. Try again.",
-    );
+    const failure = dispatched ? writeFailure(writeIssue(error)) : { uncertain: false, notice: "Nothing sent." };
+    await settleWriteAcrossScreens(scope, record, failure.uncertain ? failure.notice : undefined);
+    if (stillHere()) state = taskFailed(state, failure.notice, failure.uncertain);
+  } finally {
+    ownWrites.delete(record.requestKey);
+    render();
   }
-  render();
 }
 
 /** "Started · Codex" has been up long enough; the inbox comes back by itself. */
@@ -999,27 +1774,67 @@ function finishTask() {
 async function markSeen(threadId = state.deck?.threadId ?? state.pendingSend?.threadId) {
   if (!threadId || sendInFlight) return;
   sendInFlight = true;
+  const record: WriteRecord = { kind: "seen", threadId, requestKey: newDeviceId() };
+  const scope = journalScope;
+  const surface = reviewSurfaceEpoch;
+  const epoch = openEpoch;
+  const { screen, deck, pendingSend } = state;
+  const destination = api;
+  const stillHere = () => openEpoch === epoch && state.screen === screen && state.deck === deck && state.pendingSend === pendingSend;
+  const ready = () => surface === reviewSurfaceEpoch && surfaceVisible() && stillHere();
+  let dispatched = false;
+  let reserved = false;
+  const stop = (notice: string) => {
+    if (stillHere()) state = sendFailed({ ...state, pendingSend: null }, notice, Date.now());
+  };
+  const dispatchNow = () => { if (!ready()) return false; dispatched = true; return true; };
+  ownWrites.add(record.requestKey);
   try {
-    const result = await api.send(threadId);
-    if (!result.ok) {
-      state = sendFailed({ ...state, pendingSend: null }, "Couldn't mark seen. Try again.", Date.now());
-      render();
+    let input: ReviewSendInput | undefined;
+    if (!state.demo && state.workspace !== "sample") {
+      const fresh = await destination.getReview?.(threadId);
+      if (!ready()) { stop("Nothing sent."); return; }
+      if (!fresh || fresh.threadId !== threadId || !Array.isArray(fresh.notes) || fresh.notes.length ||
+          !fresh.sourceVersion || !fresh.revision || (deck && !sameSource(deck, fresh))) {
+        stop("Open updates again. Nothing sent.");
+        return;
+      }
+      input = { sourceVersion: fresh.sourceVersion, revision: fresh.revision };
+    }
+    const reservation = await reserveWriteAcrossScreens(scope, record);
+    reserved = reservation === "reserved";
+    if (!ready()) {
+      if (reserved) await settleWriteAcrossScreens(scope, record);
+      stop("Nothing sent.");
       return;
     }
-    state = setFlash(finishSend(state), "Marked seen", Date.now(), 2_500);
-    render();
-    console.info(`[pinpoint] marked-seen=${threadId}`);
-    void loadInbox(true);
+    if (!reserved) {
+      stop(reservation === "duplicate" ? unconfirmedNotice() : WRITE_STORAGE_FAILED);
+      return;
+    }
+    if (destination.mode === "demo") dispatchNow();
+    const result = await destination.send(threadId, input, record.requestKey, dispatchNow);
+    if (!result.ok || isUncertainWriteCode(result.code)) {
+      const failure = writeFailure(result);
+      await settleWriteAcrossScreens(scope, record, failure.uncertain ? failure.notice : undefined);
+      stop(failure.notice);
+      return;
+    }
+    await settleWriteAcrossScreens(scope, record);
+    if (stillHere()) {
+      state = setFlash(finishSend(state), "Marked seen", Date.now(), 2_500);
+      void loadInbox(true);
+    }
   } catch (error) {
-    console.warn("[pinpoint] mark seen", error);
-    state = sendFailed(
-      { ...state, pendingSend: null },
-      isNetworkFailure(error) ? shortUnreachable() : "Couldn't mark seen. Try again.",
-      Date.now(),
-    );
-    render();
+    const issue = writeIssue(error);
+    const failure = dispatched ? writeFailure(issue) : { uncertain: false,
+      notice: knownSendError(issue) ?? "Couldn't check updates. Nothing sent." };
+    if (reserved) await settleWriteAcrossScreens(scope, record, failure.uncertain ? failure.notice : undefined);
+    stop(failure.notice);
   } finally {
+    ownWrites.delete(record.requestKey);
     sendInFlight = false;
+    render();
   }
 }
 
@@ -1043,63 +1858,191 @@ async function choosePersona(persona: SamplePersona) {
  */
 async function applyPendingEdit() {
   const pending = state.pendingEdit;
-  if (!pending) return;
-  const before = state;
-  try {
-    const result = await api.edit(pending.threadId, pending.pointId, pending.text);
-    state = applyEdit(state, result);
-    console.info(`[pinpoint] edit=${pending.pointId} ok=${result.ok} method=${result.method ?? "none"} after="${result.after ?? ""}"`);
-  } catch (error) {
-    console.warn("[pinpoint] edit", error);
-    state = applyEdit(state, {
-      ok: false,
-      pointId: pending.pointId,
-      before: "",
-      error: "Couldn't change this line",
-    });
+  const draft = draftFor(state, Date.now());
+  const deck = state.deck;
+  if (!pending || !draft || !deck) return;
+  const scope = journalScope;
+  const id = keepReviewWords(draft);
+  if (!id || !draft.sourceVersion) {
+    const problem = id ? SEND_TEXT.update : PENDING_STORAGE_FAILED;
+    state = applyEdit({ ...state, pendingReview: id ? "unsaved" : "storage" },
+      { ok: false, pointId: pending.pointId, before: "", error: problem });
+    return;
   }
-  maybePersist(before, state);
+  const epoch = openEpoch;
+  const destination = api;
+  const live = !state.demo && state.workspace !== "sample";
+  const anchor = draft.notes.find(note => note.pointId === pending.pointId);
+  if (!anchor?.quote) {
+    state = applyEdit({ ...state, pendingReview: "unsaved" },
+      { ok: false, pointId: pending.pointId, before: "", error: SEND_TEXT.editAgain });
+    render();
+    return;
+  }
+  flushReviewSave();
+  const ticket = reviewRevisions.begin();
+  render(); // Remove the previous replacement before making any network request.
+  const applies = () => openEpoch === epoch && state.deck === deck && state.pendingEdit === pending && pendingReviewId === id;
+  const write = savedWrites.then(async () => {
+    if (!applies()) return;
+    try {
+      const saved = await destination.putReview(draft);
+      verifyReviewSave(deck, draft, saved);
+      if (live && !saved.revision) throw new ReviewCheckError("revision_missing");
+      if (!applies()) return;
+      const result = await destination.edit(pending.threadId, pending.pointId, pending.text, {
+        ...pending.anchor, quote: anchor.quote, sourceMessageId: draft.sourceMessageId, sourceVersion: draft.sourceVersion });
+      if (!applies()) return;
+      if (!result || typeof result.ok !== "boolean") throw new ReviewCheckError("review_unreadable");
+      if (result.pointId !== pending.pointId) throw new ReviewCheckError("notes_mismatch");
+      const stale = !result.ok ? staleReviewNotice(result, state.reviewApp ?? undefined) : undefined;
+      const problem = result.ok ? undefined : stale ?? knownSendError(result, state.reviewApp ?? undefined) ?? REVIEW_PROBLEM.save_failed;
+      if (result.ok && result.after === undefined && result.method !== "delete") throw new ReviewCheckError("review_unreadable");
+      if (result.ok && live && !result.revision) throw new ReviewCheckError("revision_missing");
+      const edited = applyEdit(state, result.ok ? result : { ...result, error: problem });
+      const receipt = result.ok ? { ...saved, revision: result.revision, notes: saved.notes.map(note =>
+        note.pointId === result.pointId ? { ...note, after: result.after ?? "" } : note) } : undefined;
+      if (receipt) verifyReviewSave(deck, draftFor(edited, Date.now())!, receipt);
+      state = result.ok ? edited : { ...edited, pendingReview: "unsaved" };
+      reviewRevisions.resolve(ticket, result.ok ? result.revision : undefined, problem, receipt, problem ? "save_failed" : undefined);
+      if (receipt) finishSavingWords(scope, id);
+      if (stale === SEND_TEXT.output) state = reviewChanged(state, stale, Date.now());
+      console.info(`[pinpoint] edit result ok=${result.ok}`);
+    } catch (error) {
+      if (!applies()) return;
+      const problem = saveProblem(error);
+      reviewRevisions.resolve(ticket, undefined, problem, undefined, checkProblem(error));
+      reviewDiagnostic(checkProblem(error));
+      state = applyEdit({ ...state, pendingReview: "unsaved" }, { ok: false, pointId: pending.pointId, before: "", error: problem });
+      if (problem === SEND_TEXT.output) state = reviewChanged(state, problem, Date.now());
+    }
+  });
+  savedWrites = write;
+  await write;
   render();
+}
+
+async function recoverPendingReview(discard: boolean) {
+  const deck = state.deck;
+  if (!deck || state.pendingEdit || state.pendingReview === "saving") return;
+  if (discard) {
+    if (pendingReviewId && !forgetPendingReview(journalScope, pendingReviewId)) {
+      state = setFlash(state, "Couldn't discard local notes.", Date.now());
+      render();
+      return;
+    }
+    const drafts = { ...state.drafts };
+    delete drafts[deck.threadId];
+    state = { ...state, drafts, notes: [], pendingReview: undefined };
+    pendingReviewId = undefined;
+    await openThreadItem({ ...threadRow(deck.threadId), kind: "review" }, undefined, undefined, deck);
+    return;
+  }
+  if (state.staleReview) return;
+  if (state.reviewApp === "gmail") {
+    const note = state.notes.filter(note => note.after === undefined).at(-1);
+    if (!note?.text) return;
+    state = { ...state, pendingEdit: { threadId: deck.threadId, pointId: note.pointId, text: note.text,
+      anchor: { quote: note.quote, sourceMessageId: deck.sourceMessageId, sourceVersion: deck.sourceVersion } } };
+    render();
+    await applyPendingEdit();
+  } else {
+    maybePersist(state, state, true);
+    flushReviewSave();
+    render();
+  }
 }
 
 async function sendReview() {
   const threadId = state.deck?.threadId ?? state.pendingSend?.threadId;
   if (!threadId || sendInFlight || state.sending) return;
-  // A debounced autosave must not land after send clears the draft and
-  // recreate it with the notes that were just delivered.
-  clearTimeout(saveTimer);
-  saveTimer = undefined;
+  const app = state.reviewApp ?? state.pendingSend?.app;
+  const gmailDeck = app === "gmail" ? state.deck : null;
+  if (reviewSendUnconfirmed(state) || state.staleReview || (app === "gmail" && !gmailDeck)) return;
+  const confirmation = confirmedReview;
+  if (state.deck && (!confirmation || !validConfirmation(confirmation) || !surfaceVisible())) {
+    state = sendFailed(state, "Review changed. Nothing sent.", Date.now());
+    render();
+    return;
+  }
   const known = new Map<string, ThreadAttention>(
     state.inbox.map((item) => [item.threadId, item.attention]),
   );
   if (state.deck) known.set(state.deck.threadId, state.deck.attention);
-  state = markSending(state);
-  render();
   sendInFlight = true;
+  const scope = journalScope;
+  const destination = api;
+  let dispatched = false;
+  const sameAttempt = () => state.screen === "countdown" && state.deck === confirmation?.deck &&
+    openEpoch === confirmation?.epoch && state.countdownStartedAt === confirmation?.started;
+  const liveAttempt = () => sameAttempt() && confirmation === confirmedReview && !!confirmation &&
+    surfaceVisible() && validConfirmation(confirmation);
+  const dispatchNow = () => {
+    if (!liveAttempt()) return false;
+    dispatched = true;
+    state = markSending(state);
+    queueMicrotask(render);
+    return true;
+  };
+  const record: WriteRecord | undefined = confirmation && { kind: "review", threadId, requestKey: confirmation.requestKey,
+    input: confirmation.input, draft: confirmation.draft };
+  if (record) ownWrites.add(record.requestKey);
   try {
-    const draft = draftFor(state, Date.now());
-    if (draft) await api.putReview(draft);
-    const result = await api.send(threadId);
-    if (!result.ok) {
-      console.warn("[pinpoint] send rejected", result.error);
-      state = sendFailed(state, "Send failed. Try again.", Date.now());
-      render();
+    if (!record) {
+      state = sendFailed(state, "Open the review first. Nothing sent.", Date.now());
       return;
     }
+    const reservation = await reserveWriteAcrossScreens(scope, record);
+    if (reservation === "reserved" && !liveAttempt()) {
+      await settleWriteAcrossScreens(scope, record);
+      return;
+    }
+    if (!liveAttempt()) return;
+    if (reservation !== "reserved") {
+      state = sendFailed(state, reservation === "duplicate" ? unconfirmedNotice(app) : WRITE_STORAGE_FAILED, Date.now());
+      return;
+    }
+    if (destination.mode === "demo" && !dispatchNow()) {
+      await settleWriteAcrossScreens(scope, record);
+      return;
+    }
+    const result = await destination.send(threadId, record.input, record.requestKey, dispatchNow);
+    if (!result.ok || isUncertainWriteCode(result.code)) {
+      const failure = writeFailure(result, app);
+      await settleWriteAcrossScreens(scope, record, failure.uncertain ? failure.notice : undefined);
+      if (!sameAttempt()) return;
+      const stale = !failure.uncertain ? staleReviewNotice(result, app ?? undefined) : undefined;
+      state = stale ? reviewChanged(state, stale, Date.now()) : sendFailed(state, failure.notice, Date.now());
+      return;
+    }
+    await settleWriteAcrossScreens(scope, record);
+    if (!sameAttempt()) return;
     console.info(`[pinpoint] sent ${result.delivered} lines=${result.receipt?.lines.length ?? 0}`);
-    state = showReceipt(state, result, Date.now());
-    render();
-    if (state.workspace === "sample") void pollSampleReply(known);
+    if (state.decisionSend && state.reviewApp === "t3") {
+      const drafts = { ...state.drafts };
+      delete drafts[threadId];
+      const notice = result.delivered === "sample" || state.demo ? "Sample: changes sent" : "Changes sent";
+      state = openLive({ ...state, drafts, notes: [], decisionSend: false }, threadRow(threadId), notice);
+    } else {
+      state = showReceipt(state, result, Date.now());
+      if (state.workspace === "sample") void pollSampleReply(known);
+    }
   } catch (error) {
-    console.warn("[pinpoint] send", error);
-    state = sendFailed(
-      state,
-      isNetworkFailure(error) ? shortUnreachable() : "Send failed. Try again.",
-      Date.now(),
-    );
-    render();
+    if (!dispatched) {
+      if (record) await settleWriteAcrossScreens(scope, record);
+      if (liveAttempt()) state = sendFailed(state, "Couldn't connect. Nothing sent.", Date.now());
+      return;
+    }
+    const issue = writeIssue(error);
+    const failure = writeFailure(issue, app);
+    if (record) await settleWriteAcrossScreens(scope, record, failure.uncertain ? failure.notice : undefined);
+    if (!sameAttempt()) return;
+    const stale = !failure.uncertain ? staleReviewNotice(issue, app ?? undefined) : undefined;
+    state = stale ? reviewChanged(state, stale, Date.now()) : sendFailed(state, failure.notice, Date.now());
   } finally {
+    if (record) ownWrites.delete(record.requestKey);
     sendInFlight = false;
+    render();
   }
 }
 
@@ -1137,6 +2080,8 @@ function finishSent() {
 }
 
 async function refreshCurrent() {
+  if (sendInFlight || state.sending) return;
+  if (state.staleReview) { await retryDeck(); return; }
   const deck = state.deck;
   if (!deck) {
     await retryDeck();
@@ -1146,9 +2091,13 @@ async function refreshCurrent() {
     const result = await api.deck(deck.threadId);
     if ("pending" in result) {
       state = setFlash(state, "Still building points", Date.now(), 2_500);
-    } else if (state.deck?.threadId === deck.threadId) {
-      state = mergeDeck(state, result);
-      state = setFlash(state, "Refreshed", Date.now(), 2_000);
+    } else if (state.deck === deck && !sendInFlight && !state.sending) {
+      const key = historyLocation?.threadId === deck.threadId ? historyLocation.key : undefined;
+      const saved = state.reviewApp === "gmail" && key ? readGmailSendLock(key, result) : undefined;
+      const locked = Boolean(saved);
+      if (!sameSource(result, deck)) reviewRevisions.reset();
+      state = locked && saved ? openDeck(collectDrafts(state, result, saved), result, false) : mergeDeck(state, result);
+      state = setFlash(state, locked ? SEND_TEXT.gmailUncertain : "Refreshed", Date.now(), 2_000);
       console.info(`[pinpoint] refreshed points=${result.points.length}`);
     }
   } catch (error) {
@@ -1192,13 +2141,28 @@ async function handleMenu(id: number) {
   const now = Date.now();
   if (now - lastMenuAt < 300) return;
   lastMenuAt = now;
-  if (state.screen === "reader") {
-    if (id>=MENU.readPoint && id<MENU.readPoint+100) state=reviewReadingPoint(state,id-MENU.readPoint);
-    else if (id===MENU.readRestart) state=startReading(state,true);
-    else if ([MENU.readSlow,MENU.readNormal,MENU.readFast].includes(id as 16|17|18) && state.reading) state={...state,reading:{...state.reading,reader:readerSetSpeed(state.reading.reader,id===MENU.readSlow?120:id===MENU.readFast?180:150,now)}};
+  if (id === MENU.savePending || id === MENU.discardPending) {
+    await recoverPendingReview(id === MENU.discardPending);
+    return;
+  }
+  if (state.screen === "reader" || state.screen === "sentence" || state.screen === "decision" || state.screen === "source") {
+    if (state.recordingStartedAt !== null || state.transcribing || state.pendingEdit) return;
+    if (id === MENU.readDecide) state = showDecisions(state);
+    else if (id === MENU.readOutline) state = showOutline(state);
+    else if (id === MENU.readSource) state = showSource(state);
+    else if (id === MENU.readAuto) state = toggleReading(state, now);
+    else if (id === MENU.readInbox) { state = backToInbox(state); void loadInbox(true); }
+    else if (id>=MENU.readPoint && id<MENU.readPoint+100) state=reviewReadingPoint(state,id-MENU.readPoint);
+    else if (id===MENU.readRestart) state=startReading(state,true,now);
+    else if ((id === MENU.readSlow || id === MENU.readNormal || id === MENU.readFast) && state.reading) {
+      const wpm = id === MENU.readSlow ? 120 : id === MENU.readFast ? 180 : 150;
+      state = { ...state, readingWpm: wpm };
+      void setReadingPace(wpm);
+      state = startReading(state, false, now);
+    }
     render();return;
   }
-  if (id===MENU.read && state.deck) {state=startReading(state);render();return;}
+  if (id===MENU.read && state.deck) {state=startReading(state,false,now);render();return;}
   if (id === MENU.icons) {
     await toggleIcons();
     return;
@@ -1216,10 +2180,8 @@ async function handleMenu(id: number) {
     if (id === MENU.refresh) await loadInbox(false);
     if (id === MENU.agree) {
       const item = state.inbox[state.inboxFocus];
-      if (item && item.attention !== "question" && item.kind !== "catch-up") {
-        state = startInboxCountdown(state, item, now);
-        render();
-        console.info(`[pinpoint] agree-send=${item.threadId}`);
+      if (item && canAgreeFromInbox(item, legacyReview)) {
+        await openThreadItem(item);
       }
     }
     if (id === MENU.markSeen) {
@@ -1257,7 +2219,7 @@ async function handleMenu(id: number) {
         state = cancelCountdown(state);
         render();
       } else {
-        state = startCountdown(state, Date.now());
+        state = state.reviewApp === "gmail" ? showDecisions(startReading(state)) : startCountdown(state, Date.now());
         render();
       }
       break;
@@ -1324,6 +2286,13 @@ function abortRecording(message: string): boolean {
   return true;
 }
 
+function suspendThreadActions() {
+  ++reviewSurfaceEpoch;
+  livePoll.setKey(null);
+  if (state.screen === "countdown" && !state.sending) state = cancelCountdown(state);
+  // Audio that already finished has its own immutable transcription context.
+}
+
 function stopRecordingForBackground() {
   if (abortRecording("Recording stopped")) render();
 }
@@ -1353,7 +2322,8 @@ el.double.addEventListener("click", () => emit("double"));
 el.wear.addEventListener("click", () => simulateWear(state.worn === false));
 el.menuButton.addEventListener("click", () => {
   el.menu.hidden = !el.menu.hidden;
-  if (!el.menu.hidden) renderMenu();
+  if (!el.menu.hidden) { suspendThreadActions(); render(); renderMenu(); }
+  else render();
 });
 el.resetSample.addEventListener("click", () => { void resetSampleWorkspace(); });
 el.retry.addEventListener("click", () => { void loadInbox(false); });
@@ -1366,14 +2336,43 @@ el.unpairDesk.addEventListener("click", () => { void disconnectDesk(); });
 
 // SDK hosts report FOREGROUND_ENTER/EXIT; browsers and other hosts get this.
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") { state=pauseReading(state); stopRecordingForBackground(); render(); }
-  else onForeground();
+  const wasHidden = pageBecameHidden;
+  pageBecameHidden = document.visibilityState === "hidden";
+  if (pageBecameHidden) {
+    const stopped = suspendReading(state, Date.now());
+    state = stopped.state;
+    if (!wasHidden) visibilityResume = stopped.resume;
+    suspendThreadActions();
+    stopRecordingForBackground();
+  } else {
+    if (surfaceVisible()) state = resumeReading(state, visibilityResume, Date.now());
+    visibilityResume = undefined;
+    onForeground();
+  }
+  render();
+});
+
+window.addEventListener("pagehide", () => {
+  pageBecameHidden = true;
+  clearTimeout(tapTimer);
+  clearTimeout(clockTimer);
+  state = pauseReading(state);
+  suspendThreadActions();
+  abortRecording("Recording stopped");
+});
+window.addEventListener("pageshow", event => {
+  if (!event.persisted) return;
+  pageBecameHidden = false;
+  render();
 });
 
 function renderMenu() {
+  clearTimeout(tapTimer);
+  tapTimer = undefined;
   const wasPlaying = state.reading?.reader.playing;
   state = pauseReading(state);
   if (wasPlaying) render();
+  livePoll.setKey(null);
   const page = livePage();
   el.menuItems.replaceChildren();
   for (const item of page.menu) {
@@ -1419,8 +2418,9 @@ window.addEventListener("keydown", (event) => {
   if (action.kind === "shortcut") runShortcut(action.shortcut);
   else if (action.gesture === "hold") {
     el.menu.hidden = !el.menu.hidden;
-    if (!el.menu.hidden) renderMenu();
-  } else emit(action.gesture);
+    if (!el.menu.hidden) { suspendThreadActions(); render(); renderMenu(); }
+    else render();
+  } else if (el.menu.hidden) emit(action.gesture);
   event.preventDefault();
 });
 
@@ -1451,7 +2451,7 @@ if (DEVICE_BUILD) el.modeLink.hidden = true;
 
 void getIconsPreference().then((icons) => connectEven(
   livePage,
-  handleInput,
+  input => handleInput(input, true),
   (message) => setText(el.host, message),
   { icons, rasterize: rasterizeImage },
 )).then((connected) => {
@@ -1463,3 +2463,7 @@ void getIconsPreference().then((icons) => connectEven(
 });
 
 void boot();
+
+window.addEventListener("storage", event => {
+  if (event.key === journalScope) render();
+});

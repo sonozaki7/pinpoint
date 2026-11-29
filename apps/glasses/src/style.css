@@ -454,7 +454,7 @@ button.primary:hover { background: var(--accent-strong); border-color: var(--acc
 .row .cue { width: 18px; display: inline-flex; justify-content: center; }
 .row .text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .scr-footer { display: flex; align-items: center; gap: 12px; white-space: normal; }
-.pictos { display: inline-flex; align-items: center; gap: 18px; }
+.pictos { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 16px; }
 .cue { display: inline-flex; align-items: center; gap: 6px; }
 .cue .verb { font-size: 0.95em; }
 .glasses .tone-hot { color: #e3ffd6; }
@@ -472,3 +472,23 @@ button.primary:hover { background: var(--accent-strong); border-color: var(--acc
 .glasses[data-screen="reader"] .scr-pane { min-height: 9em; font-size: 1.05em; line-height: 1.55; border: 0; padding: .35em 0; overflow: visible; }
 .glasses[data-screen="reader"] .scr-head { min-height: 3em; }
 .glasses[data-screen="reader"] .scr-footer { font-size:.85em; }
+
+/* The reader mirror keeps the same stationary rows, emphasis and source position as the native UI. */
+.glasses[data-screen="source"] .scr-pane,
+.glasses[data-screen="sentence"] .scr-pane,
+.glasses[data-screen="decision"] .scr-pane,
+.glasses[data-screen="live"] .scr-pane,
+.glasses[data-screen="message"] .scr-pane { min-height: 9em; border: 0; padding: .35em 0; overflow: visible; }
+.reader-line { min-height: 1.45em; white-space: pre-wrap; overflow-wrap: anywhere; }
+.reader-line[data-brightness="1"] { opacity: .56; }
+.reader-line[data-brightness="2"] { opacity: .73; }
+.reader-line.highlight { color: var(--accent-strong); background: rgba(154, 255, 101, .10); }
+
+.source-links summary { cursor: pointer; font-weight: 650; }
+.source-links dl { margin-bottom: 0; }
+.source-links dt { font-weight: 650; }
+.source-links dd { margin: .15rem 0 .7rem; overflow-wrap: anywhere; user-select: text; }
+
+.glasses[data-screen="outline"] .scr-pane { min-height: 9em; border: 0; padding: .35em 0; overflow: visible; }
+.glasses[data-screen="reader"] .scr-footer:empty { visibility: hidden; }
+.glasses[data-screen="reader"] .scr-footer { min-height: 1.6em; }

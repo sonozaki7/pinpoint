@@ -272,3 +272,35 @@ export async function setIconsPreference(on: boolean): Promise<void> {
     // localStorage still carries it when the host storage is unavailable.
   }
 }
+
+export const READING_PACE_STORAGE_KEY = "pinpoint.reading-wpm";
+export type ReadingPace = 120 | 150 | 180;
+
+function readingPace(value: unknown): ReadingPace | undefined {
+  switch (value) {
+    case "120": return 120;
+    case "150": return 150;
+    case "180": return 180;
+    default: return undefined;
+  }
+}
+
+export async function getReadingPace(): Promise<ReadingPace> {
+  try {
+    const local = readingPace(window.localStorage.getItem(READING_PACE_STORAGE_KEY));
+    if (local) return local;
+  } catch { /* storage is optional in this WebView */ }
+  const stored = await withinBudget(
+    waitForEvenAppBridge().then(bridge => bridge.getLocalStorage(READING_PACE_STORAGE_KEY)),
+    STORAGE_BUDGET_MS,
+  );
+  return readingPace(stored) ?? 150;
+}
+
+export async function setReadingPace(pace: ReadingPace): Promise<void> {
+  const value = String(pace);
+  try { window.localStorage.setItem(READING_PACE_STORAGE_KEY, value); }
+  catch { /* host storage can still keep the choice */ }
+  try { await (await waitForEvenAppBridge()).setLocalStorage(READING_PACE_STORAGE_KEY, value); }
+  catch { /* no storage; this session still keeps the pace */ }
+}

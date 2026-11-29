@@ -1,6 +1,8 @@
 import type { Deck, Note, Point, PreviewResult, ReviewDraft } from '../../../../shared/contract.js';
 import { clipText, oneLine, stripInlineMarkdown, toAscii } from './text.js';
 
+import { describeSentencePosition, isFreeSentence, validateSentenceDraft } from './sentences.js';
+
 const MAX_QUOTE = 140;
 
 function quoteFor(point: Point): string {
@@ -22,8 +24,15 @@ function plural(count: number, singular: string): string {
  * SPEC §8. Deterministic: no LLM, no model calls. Unknown point ids are ignored.
  */
 export function composeReview(deck: Deck, draft: ReviewDraft): PreviewResult {
+  validateSentenceDraft(draft, { sourceMessageId: deck.sourceMessageId, text: deck.sourceText ?? '' },
+    { displayed: true, requireVersion: Boolean(deck.sourceVersion) });
   const points = new Map(deck.points.map((point) => [point.id, point]));
-  const notes = draft.notes.filter((note) => points.has(note.pointId));
+  const notes = draft.notes.filter((note) => points.has(note.pointId) || isFreeSentence(note.pointId));
+  const location = (note: Note): string => {
+    const point = points.get(note.pointId);
+    return point ? `${point.index}. "${quoteFor(point)}"` :
+      `"${note.quote}" (${describeSentencePosition(deck.sourceText ?? '', note)})`;
+  };
 
   const objections = notes
     .filter((note) => note.verdict === 'object')
@@ -43,26 +52,23 @@ export function composeReview(deck: Deck, draft: ReviewDraft): PreviewResult {
     `Review from G2 (Pinpoint) — ${deck.points.length} point${deck.points.length === 1 ? '' : 's'}`,
   ];
 
-  for (const note of objections) {
-    const point = points.get(note.pointId)!;
-    lines.push(`✗ ${point.index}. "${quoteFor(point)}" → ${noteText(note, 'No.')}`);
-  }
-  for (const note of answers) {
-    const point = points.get(note.pointId)!;
-    lines.push(`? ${point.index}. "${quoteFor(point)}" → ${noteText(note, 'See my note.')}`);
-  }
-  for (const note of plainNotes) {
-    const point = points.get(note.pointId)!;
-    lines.push(`● ${point.index}. "${quoteFor(point)}" → ${noteText(note, 'Note.')}`);
+  if (notes.some((note) => isFreeSentence(note.pointId)) && draft.sourceVersion) {
+    lines.push(`Reading copy version: ${draft.sourceVersion}`);
   }
 
-  if (notes.length === 0) {
-    lines.push(`✓ Reviewed on G2: all ${deck.points.length} points agreed. ${closing}`);
-  } else if (agreedPoints.length > 0) {
-    lines.push(`✓ Agreed: ${agreedPoints.map((point) => point.index).join(', ')}. ${closing}`);
-  } else {
-    lines.push(`✓ Agreed: none. ${closing}`);
+  for (const note of objections) {
+    lines.push(`✗ ${location(note)} → ${noteText(note, 'No.')}`);
   }
+  for (const note of answers) {
+    lines.push(`? ${location(note)} → ${noteText(note, 'See my note.')}`);
+  }
+  for (const note of plainNotes) {
+    lines.push(`● ${location(note)} → ${noteText(note, 'Note.')}`);
+  }
+
+  lines.push(notes.length === 0 ? `No changes requested. ${closing}` :
+    deck.attention === 'plan' && (objections.length > 0 || notes.some((note) => isFreeSentence(note.pointId)))
+      ? 'Please address this feedback before proceeding.' : closing);
 
   const counts = {
     objections: objections.length,

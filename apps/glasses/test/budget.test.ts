@@ -1,3 +1,5 @@
+// Point-list budgets stay here; the reader, sentence picker and Live gesture budgets
+// are checked end to end in thread-reader.test.ts with the same press/moveFocus handlers.
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import type {
@@ -88,7 +90,7 @@ function questionDeck(): Deck {
 }
 
 function draftDeck(): Deck {
-  return deck("draft-priya", "Draft reply to Priya: contract terms", "report", [
+  return { ...deck("draft-priya", "Draft reply to Priya: contract terms", "report", [
     point(1, "draft", "Thanks for the revised contract"),
     point(2, "draft", "Net-60 payment terms", {
       quote: "We're happy to agree to net-60 payment terms.",
@@ -98,7 +100,7 @@ function draftDeck(): Deck {
     point(4, "draft", "Legal narrows clause 12"),
     point(5, "draft", "Clause 9 delivery date works"),
     point(6, "draft", "Signed copy by Friday"),
-  ]);
+  ]), recipient: "you" };
 }
 
 function notionDeck(): Deck {
@@ -371,9 +373,9 @@ test("Gmail draft fix: 3 taps + 1 voice, 'Now:' shown before sending", async () 
   ]);
   assert.match(
     pageFor(session.state, session.now).pane ?? "",
-    /^Now: We're happy to agree to net-45 payment terms\.$/,
+    /^To: you\nNow: We're happy to agree to net-45 payment terms\.$/,
   );
-  assert.match(pageFor(session.state, session.now).rows.at(-1)?.text ?? "", /^> Send to Priya · 1 change$/);
+  assert.match(pageFor(session.state, session.now).rows.at(-1)?.text ?? "", /^> Send email · 1 change$/);
   const fixed = session.state.deck?.points.find((entry) => entry.id === "p2");
   assert.ok(fixed);
   assert.match(pointRow(fixed, session.state), /CHANGED$/, "the fixed row is tagged CHANGED");

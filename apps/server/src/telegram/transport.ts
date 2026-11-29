@@ -1,7 +1,7 @@
 // Thin Bot API transport with three jobs:
 //  - dry-run: every intended call is appended to a JSON-lines log, plausible fake ids returned
 //  - rate limit: at most one call per second per chat, calls serialised per chat
-//  - retry: HTTP 429 responses wait `parameters.retry_after` seconds and retry
+//  - retry: reads may recover from network errors; writes only retry an explicit Telegram flood-control refusal
 // The bot token only ever appears in the request URL; it is never logged or put in an error.
 import { appendFile, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -47,6 +47,18 @@ export class TelegramApiError extends Error {
   }
 }
 
+class TelegramSendUnconfirmed extends TelegramApiError {
+  readonly outcomeCode = 'send_unconfirmed';
+
+  constructor(method: string, status = 0) {
+    super(method, status, 'Send unconfirmed. Check Telegram.');
+    this.name = 'TelegramSendUnconfirmed';
+    this.message = this.description;
+  }
+}
+
+const readMethods = new Set(['getChat', 'getMe', 'getForumTopicIconStickers', 'getUpdates']);
+
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => {
     setTimeout(resolve, ms);
@@ -84,6 +96,7 @@ export class TelegramTransport {
     const now = this.config.now ?? Date.now;
     const doFetch = this.config.fetchImpl ?? fetch;
     const maxRetries = this.config.maxRetries ?? 3;
+    const isRead = readMethods.has(method);
 
     for (let attempt = 0; ; attempt += 1) {
       const wait = minInterval - (now() - (this.lastCallAt.get(key) ?? 0));
@@ -94,12 +107,13 @@ export class TelegramTransport {
       try {
         response = await doFetch(`https://api.telegram.org/bot${this.config.token}/${method}`, {
           method: 'POST',
+          ...(!isRead ? { redirect:'error' as const, signal:AbortSignal.timeout(20_000) } : {}),
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(params),
         });
       } catch (error) {
-        // A dropped connection is usually transient. Retry with a short backoff instead
-        // of losing a note or a card to one failed fetch.
+        // A dropped reply is not proof a Telegram message was never sent.
+        if (!isRead) throw new TelegramSendUnconfirmed(method);
         const networkError = new TelegramApiError(method, 0, `network error: ${errorMessage(error)}`);
         if (attempt < maxRetries) {
           await sleep(Math.min(1000 * 2 ** attempt, 5000));
@@ -109,14 +123,23 @@ export class TelegramTransport {
       }
 
       const body = (await response.json().catch(() => undefined)) as TelegramResponse | undefined;
-      if (body?.ok) return body.result as T;
+      if (response.ok && body?.ok === true && body.result !== undefined) return body.result as T;
+      if (!isRead && (response.status >= 500 || body?.ok !== false ||
+          response.status < 400 || response.status !== body.error_code)) {
+        throw new TelegramSendUnconfirmed(method,response.status);
+      }
 
       const code = body?.error_code ?? response.status;
       const description = body?.description ?? `HTTP ${response.status}`;
       const retryAfter = body?.parameters?.retry_after;
 
-      if (code === 429 && attempt < maxRetries) {
-        await sleep(Math.max(1, Number(retryAfter ?? 1)) * 1000);
+      // Only the documented unsuccessful flood-control response is proof of
+      // refusal. An HTTP 5xx/HTML proxy reply never qualifies.
+      // https://core.telegram.org/bots/api#responseparameters
+      if (response.status === 429 && body?.ok === false && body.error_code === 429 &&
+          typeof retryAfter === 'number' && Number.isSafeInteger(retryAfter) &&
+          retryAfter >= 0 && retryAfter <= 60 && attempt < maxRetries) {
+        await sleep(Math.max(1,retryAfter) * 1000);
         continue;
       }
       throw new TelegramApiError(method, code, description, retryAfter);

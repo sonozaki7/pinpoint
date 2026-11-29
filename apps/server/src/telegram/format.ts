@@ -146,7 +146,7 @@ export function needsCard(
   let footer = 'Review it on your G2, or:';
   if (thread.attention === 'failed') footer = 'Open it on your G2, or:';
   else if (app === 'notion') footer = 'Approve it on your G2, or:';
-  else if (app === 'gmail') footer = 'Send it from your G2, or:';
+  else if (app === 'gmail') footer = 'Open this draft in Gmail.';
   return {
     firstLine: cardFirstLine(thread, deck.points.length, context),
     titleLine: cardTitleLine(thread, context),

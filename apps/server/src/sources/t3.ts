@@ -1,3 +1,4 @@
+import { isFreeSentence } from '../core/sentences.js';
 import type { Deck, ReviewDraft } from '../../../../shared/contract.js';
 import type { AttentionSource, AttentionThread, T3Client } from '../core/types.js';
 import type { ReviewSource, SourceDelivery, SourceDeliveryInput, SourceDetail } from './types.js';
@@ -46,7 +47,9 @@ export class T3ReviewSource implements ReviewSource {
     message: string,
     source: AttentionSource,
   ): Promise<void> {
+    const free = draft.notes.some((note) => isFreeSentence(note.pointId));
     if (source.kind === 'question' && source.question) {
+      if (free) throw new Error('Answer the T3 question first.');
       const answers: Record<string, string> = {};
       for (const question of source.question.questions) {
         const point = deck.points.find((candidate) => candidate.questionId === question.id);
@@ -67,7 +70,7 @@ export class T3ReviewSource implements ReviewSource {
     // Plan approval (SPEC §6, docs/t3-api-notes.md §4): with no objections the
     // user is saying "implement it", so send the plan the way the T3 web app
     // does, with sourcePlanRef. Reviewer notes ride along in the same message.
-    if (source.kind === 'plan') {
+    if (source.kind === 'plan' && !free) {
       const objections = draft.notes.filter((note) => note.verdict === 'object');
       if (objections.length === 0) {
         const notes = draft.notes
@@ -80,16 +83,22 @@ export class T3ReviewSource implements ReviewSource {
           .filter((entry): entry is string => entry !== null);
         const extra =
           notes.length > 0 ? `\n\nReviewer notes from Pinpoint:\n${notes.join('\n')}` : '';
-        await this.t3.sendMessage(
-          thread.threadId,
-          `${PLAN_IMPLEMENT_PREFIX}${source.text.trim()}${extra}`,
-          { sourcePlanId: source.sourceMessageId },
-        );
-        console.info(`[service] approved plan for ${thread.title} (no objections)`);
+        if (this.t3.threadMessage && !this.demo) {
+          const result = await this.t3.threadMessage(thread.threadId, {
+            intent: 'approve', expectedMessageId: source.sourceMessageId, text: extra.trim(),
+          }, 'review');
+          if (!result.ok) throw new Error(result.error ?? 'Plan approval failed.');
+        } else {
+          await this.t3.sendMessage(
+            thread.threadId,
+            `${PLAN_IMPLEMENT_PREFIX}${source.text.trim()}${extra}`,
+            { sourcePlanId: source.sourceMessageId },
+          );
+        }
         return;
       }
     }
 
-    await this.t3.sendMessage(thread.threadId, message);
+    await this.t3.sendMessage(thread.threadId, message, free ? { expectedSource: source } : undefined);
   }
 }

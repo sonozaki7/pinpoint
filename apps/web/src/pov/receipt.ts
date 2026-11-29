@@ -14,8 +14,6 @@ export interface SentReview {
   app: AppId;
   title: string;
   destination: string;
-  /** The exact message the agent received (composed by the app). */
-  review: string;
   notes: SentNote[];
   reply?: string;
   taps: number;
@@ -62,7 +60,7 @@ function status(text: string): HTMLElement {
 export function destinationFor(app: AppId, to: string | undefined): string {
   if (app === "notion") return "Notion";
   if (app === "gmail") return to ? `Gmail · ${to}` : "Gmail";
-  return "your coding agent";
+  return "T3 Code";
 }
 
 export function tallyLine(sent: Sent): string {
@@ -83,7 +81,7 @@ export function renderReceipt(
   body.replaceChildren();
   const mark = appTileNode(sent.kind === "task" ? "t3" : sent.app, 22);
   where.replaceChildren(mark, document.createTextNode(sent.destination));
-  title.textContent = "Sent";
+  title.textContent = "Sample receipt";
 
   if (sent.kind === "task") {
     body.append(block("You said", "receipt-quote", sent.request));
@@ -98,44 +96,35 @@ export function renderReceipt(
   }
 
   if (sent.app === "t3") {
-    body.append(block("The agent received", "receipt-copy receipt-mono", sent.review || "Review sent."));
-    body.append(
-      sent.reply
-        ? block("It replied", "receipt-copy", sent.reply)
-        : waiting("It replied", "Reading the change…"),
-    );
-    foot.textContent = "Sample workspace · this exact message is composed by the app.";
+    for (const note of sent.notes) {
+      body.append(block("On this sentence", "receipt-quote", note.quote));
+      body.append(block("Your change", "receipt-copy", note.text));
+    }
+    if (!sent.notes.length) body.append(status("Sample review complete."));
+    if (sent.reply) body.append(block("Sample result", "receipt-copy", sent.reply));
+    else if (sent.notes.length) body.append(waiting("Sample result", "The sample agent is working. Read its next answer on the glasses."));
+    foot.textContent = "Sample only · no real agent was contacted.";
     return;
   }
 
   if (sent.app === "notion") {
     if (sent.notes.length === 0) body.append(block("The page", "receipt-copy", "Approved with no comments."));
     for (const note of sent.notes) {
-      body.append(block("On this paragraph", "receipt-quote", note.quote));
+      body.append(block("On this sentence", "receipt-quote", note.quote));
       if (note.text) body.append(block("Your comment", "receipt-copy", note.text));
     }
-    body.append(status("Posted to Notion"));
+    body.append(status("Sample comment · no Notion page changed."));
     foot.textContent = "Sample page · the comment attaches to that block.";
     return;
   }
 
-  if (sent.notes.length === 0) body.append(block("The draft", "receipt-copy", "Sent as written."));
+  if (sent.notes.length === 0) body.append(block("The draft", "receipt-copy", "Sample draft unchanged."));
   for (const note of sent.notes) {
     body.append(block("Was", "receipt-old", note.quote));
     body.append(block("Now", "receipt-new", note.after ?? "Line removed"));
   }
-  body.append(status("Sent"));
+  body.append(status("No email was sent."));
   foot.textContent = "Sample draft · only that one sentence changed.";
-}
-
-/** The agent's sample reply, built only from what was sent. */
-export function sampleReply(review: SentReview): string {
-  const first = review.notes[0];
-  if (!first) return "Thanks. Continuing with the plan as written.";
-  const said = (first.text || "").replace(/[.!?]+$/, "").trim();
-  if (first.verdict === "answer") return `Thanks. I'll go with “${said}” and keep going.`;
-  const lead = said ? said.charAt(0).toLowerCase() + said.slice(1) : "make that change";
-  return `Thanks. I'll ${lead}, then re-check the steps that depend on it.`;
 }
 
 /** What a started task comes back with, a few seconds later (sample). */

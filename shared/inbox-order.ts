@@ -25,9 +25,13 @@ function time(value: string): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+function section(kind: InboxItem["kind"]): number {
+  return kind === "catch-up" ? 2 : kind === "working" ? 1 : 0;
+}
+
 export function sortInbox(items: readonly InboxItem[]): InboxItem[] {
   return [...items].sort((a, b) => {
-    const news = Number(a.kind === "catch-up") - Number(b.kind === "catch-up");
+    const news = section(a.kind) - section(b.kind);
     if (news !== 0) return news;
     const attention = ATTENTION_ORDER[a.attention] - ATTENTION_ORDER[b.attention];
     // Parsed, not compared as text: sources format timestamps differently (".000Z", "+09:00").

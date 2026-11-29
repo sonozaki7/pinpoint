@@ -106,17 +106,14 @@ test("review anchors require the same thread as well as the source version", () 
 
 test("auto reading advances pages but never records approval, sends, or marks more points seen", () => {
   const review = reviewOf();
-  let state = startReading(review);
+  let state = startReading(review, true, 1_000);
   const initial = { notes: state.notes, seen: state.seen, drafts: state.drafts, resolved: state.resolved };
-  const result = press(state, 1_000);
-  assert.equal(result.effect, undefined);
-  state = result.state;
   assert.equal(state.reading?.reader.playing, true);
   for (let n = 0; n <= state.reading!.reader.document.pages.length; n++) {
     if (!state.reading!.reader.playing) break;
     state = tickReading(state, state.reading!.reader.nextAt!);
   }
-  assert.equal(state.screen, "reader");
+  assert.equal(state.screen, "decision");
   assert.equal(state.reading?.reader.atEnd, true);
   assert.equal(state.reading?.reader.playing, false);
   assert.equal(state.countdownStartedAt, null);
@@ -145,9 +142,12 @@ test("manual pages, pause and taking off the glasses stop the reader clock", () 
 test("back/continue preserves a paused same-version bookmark, while changed text resets it", () => {
   const atPage = moveReading(startReading(reviewOf()), 2);
   assert.equal(atPage.reading?.reader.pageIndex, 2);
-  const back = doubleTap(toggleReading(atPage, 1_000)).state;
-  assert.equal(back.screen, "review");
-  assert.equal(back.reading?.reader.playing, false);
+  const picking = press(toggleReading(atPage, 1_000), 1_100).state;
+  assert.equal(picking.screen, "sentence");
+  assert.equal(picking.reading?.reader.playing, false);
+  const back = doubleTap(picking, 1_200).state;
+  assert.equal(back.screen, "reader");
+  assert.equal(back.reading?.reader.playing, true);
   const continued = startReading(back);
   assert.equal(continued.reading?.reader.pageIndex, 2);
   assert.equal(continued.reading?.reader.playing, false);
@@ -176,7 +176,7 @@ test("full reading retains service identity and fits every native 576 by 288 pag
       const page = pageFor(state, 0);
       assert.equal(page.kind, "reader");
       assert.equal(page.visual?.lead?.app, fixture.thread.app);
-      assert.ok(page.pane!.split("\n").length <= 5);
+      assert.ok(page.pane!.split("\n").length <= 6);
       for (const mode of ["text", "icons"] as const) {
         const layout = layoutFor(page, mode);
         for (const box of [...layout.text, ...(layout.images ?? [])]) {

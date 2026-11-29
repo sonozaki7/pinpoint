@@ -2,7 +2,7 @@ export type Gesture = "up" | "down" | "tap" | "double" | "hold";
 
 const HOLD_MS = 560;
 const TAP_DELAY_MS = 250;
-const DOUBLE_MS = 360;
+const DOUBLE_MS = TAP_DELAY_MS;
 const DRAG_STEP = 28;
 const WHEEL_STEP = 34;
 
@@ -16,7 +16,7 @@ export class RingController {
   private readonly onGesture: (gesture: Gesture) => void;
   private holdTimer: ReturnType<typeof setTimeout> | undefined;
   private tapTimer: ReturnType<typeof setTimeout> | undefined;
-  private lastTapAt = 0;
+  private lastTapAt = Number.NEGATIVE_INFINITY;
   private startX = 0;
   private startY = 0;
   private moved = false;
@@ -26,16 +26,40 @@ export class RingController {
   private wheelLockedUntil = 0;
   private turn = 0;
 
-  constructor(surface: HTMLElement, onGesture: (gesture: Gesture) => void) {
+  constructor(
+    surface: HTMLElement,
+    onGesture: (gesture: Gesture) => void,
+    private readonly immediateTap: () => boolean,
+    private readonly captureTap: () => () => void,
+  ) {
     this.surface = surface;
     this.onGesture = onGesture;
     surface.addEventListener("pointerdown", this.onPointerDown);
     surface.addEventListener("pointermove", this.onPointerMove);
     surface.addEventListener("pointerup", this.onPointerUp);
     surface.addEventListener("pointercancel", this.onPointerCancel);
+    surface.addEventListener("lostpointercapture", this.onPointerCancel);
+    // Browsers and assistive technology can activate the native button without a pointer.
+    surface.addEventListener("click", event => {
+      if (event.detail === 0) this.onGesture("tap");
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        this.reset();
+      }
+    });
     surface.addEventListener("wheel", this.onWheel, { passive: false });
     surface.addEventListener("contextmenu", (event) => event.preventDefault());
     surface.addEventListener("keydown", this.onKeyDown);
+  }
+
+  reset(): void {
+    const pointer = this.activePointer;
+    this.endPointer();
+    this.cancelTap();
+    if (pointer !== null && this.surface.hasPointerCapture(pointer)) this.surface.releasePointerCapture(pointer);
+    this.wheelTotal = 0;
+    this.wheelLockedUntil = 0;
   }
 
   private pulse(direction: Gesture): void {
@@ -49,6 +73,7 @@ export class RingController {
     const now = performance.now();
     if (now < this.wheelLockedUntil) return;
     this.wheelLockedUntil = now + 130;
+    this.cancelTap();
     this.turn += direction === "down" ? 17 : -17;
     this.turn = Math.max(-140, Math.min(140, this.turn));
     this.surface.style.setProperty("--ring-turn", `${this.turn}deg`);
@@ -79,6 +104,7 @@ export class RingController {
     clearTimeout(this.holdTimer);
     this.holdTimer = setTimeout(() => {
       this.held = true;
+      this.cancelTap();
       this.surface.classList.add("is-held");
       this.onGesture("hold");
     }, HOLD_MS);
@@ -89,6 +115,7 @@ export class RingController {
     const dx = event.clientX - this.startX;
     const dy = event.clientY - this.startY;
     if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+      this.moved = true;
       clearTimeout(this.holdTimer);
       this.surface.classList.remove("is-pressed");
     }
@@ -119,23 +146,36 @@ export class RingController {
     this.surface.classList.remove("is-pressed", "is-held");
   }
 
+  private cancelTap(): void {
+    clearTimeout(this.tapTimer);
+    this.tapTimer = undefined;
+    this.lastTapAt = Number.NEGATIVE_INFINITY;
+  }
+
   private queueTap(): void {
+    if (this.immediateTap()) {
+      this.cancelTap();
+      this.pulse("tap");
+      this.onGesture("tap");
+      return;
+    }
     const now = performance.now();
     if (now - this.lastTapAt <= DOUBLE_MS) {
       clearTimeout(this.tapTimer);
       this.tapTimer = undefined;
-      this.lastTapAt = 0;
+      this.lastTapAt = Number.NEGATIVE_INFINITY;
       this.pulse("double");
       this.onGesture("double");
       return;
     }
     this.lastTapAt = now;
+    const complete = this.captureTap();
     clearTimeout(this.tapTimer);
     this.tapTimer = setTimeout(() => {
       this.tapTimer = undefined;
-      this.lastTapAt = 0;
+      this.lastTapAt = Number.NEGATIVE_INFINITY;
       this.pulse("tap");
-      this.onGesture("tap");
+      complete();
     }, TAP_DELAY_MS);
   }
 
@@ -143,7 +183,7 @@ export class RingController {
     if (event.key === " " || event.key === "Spacebar") {
       event.preventDefault();
       event.stopPropagation();
-      this.queueTap();
+      if (!event.repeat) this.onGesture("tap");
     }
   };
 }

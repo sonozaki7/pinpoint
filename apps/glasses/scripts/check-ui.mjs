@@ -18,7 +18,7 @@ try {
   const phone = await browser.newPage({ viewport: { width: 320, height: 900 } });
   for (const width of [320, 390, 768, 1024, 1440]) {
     await phone.setViewportSize({ width, height: 900 });
-    await phone.goto(`${base}?mock=1`);
+    await phone.goto(`${base}?mock=1&legacy=1`);
     await phone.waitForFunction(() => document.querySelector("#glasses-list")?.children.length === 6);
     const overflow = await phone.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
     assert.equal(overflow, false, `page overflow at ${width}px`);
@@ -65,14 +65,17 @@ try {
       callHandler: async (handler, raw) => {
         const message = JSON.parse(raw);
         window.__bridgeCalls.push({ handler, ...message });
+        if (message.method === "getDeviceInfo") return { status: { isWearing: true } };
         if (message.method === "createStartUpPageContainer") return 0;
         return true;
       },
     };
   });
-  await page.goto(`${base}?mock=1`);
+  await page.goto(`${base}?mock=1&legacy=1`);
   await page.waitForFunction(() => typeof window._listenEvenAppMessage === "function");
   await page.waitForFunction(() => document.querySelector("#host-status")?.textContent?.includes("Glasses connected"));
+  // The stand-in sensor must be on before a real review can count down.
+  await page.evaluate(() => { window.pinpoint.simulateWear(true); });
   await page.waitForFunction(() => document.querySelector("#glasses-list")?.children.length === 6);
   await page.waitForFunction(() => window.__bridgeCalls.some((call) =>
     call.method === "rebuildPageContainer" && (call.data.listObject?.length ?? 0) > 0));
@@ -189,7 +192,7 @@ try {
       },
     };
   });
-  await icons.goto(`${base}?mock=1`);
+  await icons.goto(`${base}?mock=1&legacy=1`);
   await icons.waitForFunction(() => window.__bridgeCalls.some((call) => call.method === "updateImageRawData"));
   await icons.waitForFunction(() => document.querySelector("#glasses-list")?.children.length === 6);
   const iconCalls = await icons.evaluate(() => window.__bridgeCalls);

@@ -29,7 +29,36 @@ export interface InboxItem {
   app?: AppId; // source of the work; absent = 't3'
   needsYou?: number; // points that need your judgment (flagged); the rest are routine and count as agreed
   changed?: number; // points new or changed since your last review of this thread (revisions only)
-  kind?: 'review' | 'catch-up'; // 'catch-up' = one line per agent update since you last looked (read-only)
+  kind?: 'review' | 'catch-up' | 'working'; // 'catch-up' = one line per agent update since you last looked (read-only)
+  runId?: string; // working rows only
+  startedAt?: string; // working rows only
+}
+
+export type ThreadIntent = 'reply' | 'steer' | 'approve';
+export interface ThreadMessageInput {
+  intent: ThreadIntent;
+  text?: string;                // required for reply and steer; optional extra words for approve
+  expectedMessageId?: string;   // the Deck.sourceMessageId that was read; required for approve
+  expectedSourceVersion?: string; // the Deck.sourceVersion that was read; required for approve
+  expectedRunId?: string;       // required for steer: the run the user saw
+}
+export interface ThreadMessageResult {
+  ok: boolean;
+  threadId: string;
+  delivered?: 't3' | 'sample';
+  mode?: 'started' | 'queued' | 'steered';
+  error?: string;               // short enough for the glasses (<= 44 chars)
+  code?: 'changed' | 'run_finished' | 'not_allowed' | 'unsupported' | 'failed' | 'send_unconfirmed';
+}
+export interface ThreadLive {
+  threadId: string;
+  title: string;
+  state: 'working' | 'needs-you' | 'idle' | 'failed';
+  runId?: string;
+  startedAt?: string;
+  progress: string[];           // up to 3 newest visible assistant progress lines, plain text, newest last
+  latestMessageId?: string;
+  updatedAt: string;
 }
 
 /** GET /api/inbox response. `status` is the glance line across all your agents. */
@@ -80,6 +109,8 @@ export interface Point {
 export interface Deck {
   threadId: string;
   sourceMessageId: string;
+  sourceVersion?: string; // hash of the source id and complete displayed text
+  recipient?: string; // Gmail only: "you" for the connected account; otherwise its exact To address
   /** Exact original output for the reader, bound to this sourceMessageId. Omitted when unavailable. */
   sourceText?: string;
   title: string;
@@ -93,11 +124,13 @@ export interface Deck {
 export type Verdict = 'object' | 'note' | 'answer';
 
 export interface Note {
-  pointId: string;
+  pointId: string; // free sentence: `s:${start}-${end}` (UTF-16 offsets into Deck.sourceText)
+  quote?: string; // exact text this note was anchored to
   verdict: Verdict;
   text?: string; // transcript or typed text
   option?: string; // chosen option for questions
   audioMs?: number;
+  editProof?: string; // desk-owned proof for a Gmail replacement; never accepted from the app
   after?: string; // 'draft' points (e.g. a Gmail draft sentence): the sentence after your note was applied
 }
 
@@ -110,6 +143,8 @@ export interface Note {
  */
 export interface EditResult {
   ok: boolean;
+  revision?: string; // opaque revision of the saved review
+  code?: string;
   pointId: string;
   before: string;
   after?: string; // absent when the line was deleted or the edit failed
@@ -133,7 +168,10 @@ export interface AskResult {
 
 export interface ReviewDraft {
   threadId: string;
+  revision?: string; // opaque revision of the saved review
   sourceMessageId: string;
+  sourceVersion?: string; // required for notes selected directly from the reading copy
+  deckBinding?: string; // desk-owned proof of the exact point layout; not accepted from the app
   notes: Note[]; // at most one per point
   seen: string[]; // point ids the user focused
   updatedAt: string;
@@ -145,8 +183,18 @@ export interface PreviewResult {
   counts: { objections: number; answers: number; notes: number; agreed: number };
 }
 
+/**
+ * POST /api/review/:threadId/send: use the same Idempotency-Key header as thread messages.
+ * Live Gmail retains its source-version and revision confirmation.
+ */
+export interface ReviewSendInput {
+  sourceVersion?: string;
+  revision?: string;
+}
+
 export interface SendResult {
   ok: boolean;
+  code?: string; // includes 'send_unconfirmed' (T3 or Notion) and 'client_update_required'
   delivered: 't3' | 'notion' | 'gmail' | 'demo-log' | 'sample'; // 'sample': Pinpoint Cloud sample workspace (no real agent)
   telegramLink?: string;
   error?: string;

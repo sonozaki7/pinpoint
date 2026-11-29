@@ -182,6 +182,10 @@ export class PairingStore {
       };
     }
 
+    if (this.tokens.size >= this.maxTokens && !this.tokensByDevice.has(input.deviceId)) {
+      return { ok: false, reason: 'rate_limited', error: 'Pairing is full. Try later.', retryAfterSeconds: 60 };
+    }
+
     // Single use: remove before returning the token.
     this.codes.delete(codeHash);
     if (this.codeByDesk.get(entry.deskId) === codeHash) {
@@ -200,7 +204,6 @@ export class PairingStore {
     const bucket = this.tokensByDevice.get(input.deviceId) ?? new Set<string>();
     bucket.add(tokenHash);
     this.tokensByDevice.set(input.deviceId, bucket);
-    if (this.tokens.size > this.maxTokens) this.evictOldestToken();
     return { ok: true, token, deskId: entry.deskId };
   }
 
@@ -213,10 +216,19 @@ export class PairingStore {
     return { deviceId: entry.deviceId, deskId: entry.deskId, createdAt: entry.createdAt };
   }
 
+  /** One bounded snapshot for a registry sweep. */
+  protectedDeskIds(): Set<string> {
+    this.sweep();
+    return new Set([
+      ...[...this.codes.values()].map((code) => code.deskId),
+      ...[...this.tokens.values()].map((token) => token.deskId),
+    ]);
+  }
+
   /** True when this desk still has a live code or at least one device token. */
   deskHasState(deskId: string): boolean {
     const codeHash = this.codeByDesk.get(deskId);
-    if (codeHash && this.codes.has(codeHash)) return true;
+    if (codeHash && (this.codes.get(codeHash)?.expiresAt ?? 0) > this.now()) return true;
     for (const entry of this.tokens.values()) {
       if (entry.deskId === deskId) return true;
     }
@@ -275,15 +287,4 @@ export class PairingStore {
     this.tokensByDevice.clear();
   }
 
-  private evictOldestToken(): void {
-    const oldest = this.tokens.keys().next().value as string | undefined;
-    if (!oldest) return;
-    const entry = this.tokens.get(oldest);
-    this.tokens.delete(oldest);
-    if (entry) {
-      const bucket = this.tokensByDevice.get(entry.deviceId);
-      bucket?.delete(oldest);
-      if (bucket && bucket.size === 0) this.tokensByDevice.delete(entry.deviceId);
-    }
-  }
 }

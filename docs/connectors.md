@@ -5,7 +5,7 @@ review source hands Pinpoint work that is already waiting for a human:
 
 | Source | What Pinpoint reads | Where a note lands |
 |---|---|---|
-| Gmail drafts | A draft an agent already wrote, under `GMAIL_DRAFTS_QUERY` | The sentence is edited in place; send sends that draft |
+| Gmail drafts | A draft an agent already wrote, under `GMAIL_DRAFTS_QUERY` | The selected sentence changes; send uses the exact reviewed version |
 | Notion pages | Rows in `NOTION_REVIEW_DB` whose status is `Needs review` | A comment on the exact block, then the page status changes |
 
 T3 Code is the third source and uses its own client (`src/t3`). Pinpoint never
@@ -52,15 +52,31 @@ for calendar access.
    recipient first name, subject, body, update time and a
    `https://mail.google.com/mail/u/0/#drafts/<id>` link.
 
-`getDraft(id)` reads one draft the same way, for a fresh body before editing.
+When the draft opens for review, Pinpoint reads Gmail's raw message. The
+review version identifies the exact bytes, draft ID, message ID, and Gmail
+thread. The bytes include every header (including To, Cc, Bcc, From, Subject,
+Reply-To and reply threading) and the whole body. Pinpoint compares them again
+immediately before sending. If anything is different, it sends nothing and
+returns **Draft changed. Review it again.**
 
-`updateDraft(id, body)` keeps the recipient, Cc/Bcc, subject and thread, builds
-an RFC 2822 plain-text message and calls `PUT /gmail/v1/users/me/drafts/:id`
-with the base64url `raw` message.
+The glasses and Telegram show the exact single To address. Pinpoint says
+`you` only when it exactly matches the main address returned by the
+[connected Gmail profile](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users/getProfile).
+A plus-alias is not the main address and is shown in full. Use sample data
+or a verified self-addressed draft for recordings; do not record a screen
+that shows someone’s email address.
 
-`sendDraft(id)` calls `POST /gmail/v1/users/me/drafts/send` with that id and
-returns the sent message id, thread id and the thread link. Sending is the last
-step: the draft is not regenerated.
+Only unambiguous, single-part plain text can be edited or sent. Drafts with
+multiple To addresses, Cc, Bcc, group or encoded addressing, Reply-To or
+Sender pointing elsewhere, HTML, attachments, inline files, or unsupported
+encodings must be opened in Gmail (**Open this draft in Gmail.**).
+
+The glasses must send the version shown in the confirmation, and the
+revision returned by the most recent edit or save if any notes or edits
+are stored. Every save creates a new revision, even if its content is
+unchanged; a desk restart can also retire revisions. Reopen the review
+after a change. Older glasses without version support can still read the
+draft but should send it in Gmail.
 
 ### One point per sentence
 
@@ -90,9 +106,27 @@ the glasses show it immediately. A failed rewrite returns
 `error: "Couldn't change this line"` and changes nothing. The deterministic path
 takes well under 300 ms and is the only path in the cloud sample.
 
-On send, every saved `after` is applied to the current draft body in point
-order; the draft is updated only if something changed, then sent. The receipt is
-`Sent to Priya` with the Gmail thread link.
+On send, Pinpoint replaces only the selected sentence ranges in the reviewed
+body. It keeps the original headers, threading, character set and transfer
+encoding. It never updates the stored Gmail draft as a separate step.
+[Google's Gmail draft guide](https://developers.google.com/workspace/gmail/api/guides/drafts#send-drafts)
+documents sending the draft ID and the exact `message.raw` together in a
+single [`drafts.send` request](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.drafts/send).
+An edit after Pinpoint's last check cannot change which text or recipients
+Pinpoint submits. Google does not document a compare-and-send condition on the
+draft version: do not edit or send the same draft in Gmail at the same time.
+
+Pinpoint makes at most one send attempt per draft from its desk data directory.
+A small private receipt holds a hash of the draft ID and the send status; no
+message text or recipients are written there. Keep this directory
+(`gmail-send-receipts` inside the desk data directory) across upgrades. If
+Gmail does not confirm the attempt, Pinpoint says
+**Send unconfirmed. Check Gmail.** and does not retry. Look in Sent before
+doing anything else. A Gmail acceptance is not recipient delivery.
+
+Telegram can open the draft in Gmail, but does not send it or offer a
+confirmation. Old Gmail buttons say **Open this draft in Gmail.** and send
+nothing. This does not remove any previously recorded send protection.
 
 ### Flags
 
@@ -121,9 +155,11 @@ recursing up to three levels. Every line keeps its **block id**, which is what
 makes a point's feedback land on the exact paragraph.
 
 `commentOnBlock(blockId, text)` calls `POST /v1/comments` with
-`parent: { block_id }`. Some workspaces reject block parents; the source then
-posts one page comment that quotes the sentence:
-`"<sentence>" — Change: <note> — via Pinpoint (G2)`.
+`parent: { block_id }`. Pinpoint verifies every target before posting; it
+does not guess an ambiguous block or fall back to a page comment. Notion
+supports block comments, not new selected-text discussions, so a selected
+sentence is quoted inside its exact block comment.
+[Notion's comment API](https://developers.notion.com/reference/create-a-comment).
 
 `setReviewStatus(pageId, status)` calls `PATCH /v1/pages/:id` with the status
 property. Sending a review sets:
@@ -134,6 +170,16 @@ property. Sending a review sets:
 Each note becomes one comment on its block (`Change: …` for an objection,
 `Note: …` otherwise) with ` — via Pinpoint (G2)` at the end. The receipt shows
 `1 comment on Launch post` and `Status: Changes requested`, with the page link.
+
+Pinpoint never automatically retries a Notion write. A documented refusal
+before any comment or status change means nothing was posted. If a response
+is missing or uncertain, or a later step fails after a confirmed comment,
+Pinpoint stops and says **Send unconfirmed. Check Notion.** It never changes
+the status after a failed comment. Notion documents that it can save a write
+and still return HTTP 503. The one automatic retry is for reads only,
+including Notion search and database queries.
+[Notion status codes](https://developers.notion.com/reference/status-codes)
+and [request limits](https://developers.notion.com/reference/request-limits).
 
 ### Flags and anchors
 
@@ -217,11 +263,13 @@ T3_PROJECTS=pinpoint
 ```
 
 ```bash
-npm --prefix apps/server run dev
+npm --prefix apps/server run desk
 ```
 
 The inbox now merges T3 threads, Notion review pages (`notion:<pageId>`) and
-Gmail drafts (`gmail:<draftId>`).
+Gmail drafts (`gmail:<draftId>`). Pair your device using the code; the live
+local HTTP listener does not accept unauthenticated clients. See
+[Desk pairing](desk-pairing.md) for options.
 
 ## Checks
 

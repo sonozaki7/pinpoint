@@ -3,6 +3,8 @@ import {
   RELAY_MAX_BYTES,
   RELAY_TIMEOUT_MS,
   cleanDeskName,
+  readDeskCapabilities,
+  type DeskCapability,
   newRequestId,
   shortHash,
   type CloudToDesk,
@@ -10,6 +12,7 @@ import {
   type RelayRequest,
   type RelayResponse,
 } from '../relay/protocol.js';
+import { FixedWindowRateLimiter } from './rateLimit.js';
 import { PairingStore } from './pairing.js';
 
 /** Minimal socket surface, so tests can use a plain in-memory pair. */
@@ -26,6 +29,8 @@ export interface DeskHubOptions {
   relayTimeoutMs?: number;
   pairing?: PairingStore;
   maxDesks?: number;
+  maxNewDesksPerIp?: number;
+  disconnectGraceMs?: number;
   /** Test hook: one line per desk event. Defaults to console.info. */
   log?: (line: string) => void;
   helloTimeoutMs?: number;
@@ -36,6 +41,11 @@ export class DeskOfflineError extends Error {
     super('Your desk is offline. Start Pinpoint on your computer.');
     this.name = 'DeskOfflineError';
   }
+}
+
+/** A request was already dispatched when the socket went away. */
+export class DeskDeliveryUncertainError extends Error {
+  constructor() { super('The desk disconnected before answering.'); }
 }
 
 export class DeskTimeoutError extends Error {
@@ -75,9 +85,10 @@ interface DeskEntry {
   deskId: string;
   name: string;
   socket: DeskSocket | null;
-  connectedAt: number | null;
+  disconnectedAt: number | null;
   /** Incremented on every attach; stale sockets may not mutate the entry. */
   generation: number;
+  capabilities: ReadonlySet<DeskCapability> | null;
 }
 
 interface PendingRelay {
@@ -105,6 +116,10 @@ export class DeskHub {
   private readonly now: () => number;
   private readonly relayTimeoutMs: number;
   private readonly maxDesks: number;
+  private readonly newDesks: FixedWindowRateLimiter;
+  private readonly disconnectGraceMs: number;
+  private nextGeneration = 0;
+  private lastSweep = -Infinity;
   private readonly log: (line: string) => void;
   private readonly helloTimeoutMs: number;
 
@@ -113,6 +128,8 @@ export class DeskHub {
     this.relayTimeoutMs = Math.max(50, options.relayTimeoutMs ?? RELAY_TIMEOUT_MS);
     this.pairing = options.pairing ?? new PairingStore({ now: this.now });
     this.maxDesks = Math.max(1, options.maxDesks ?? DEFAULT_MAX_DESKS);
+    this.newDesks = new FixedWindowRateLimiter(options.maxNewDesksPerIp ?? 20);
+    this.disconnectGraceMs = Math.max(0, options.disconnectGraceMs ?? 30_000);
     this.log = options.log ?? ((line: string) => console.info(line));
     this.helloTimeoutMs = Math.max(10, options.helloTimeoutMs ?? HELLO_TIMEOUT_MS);
   }
@@ -134,9 +151,14 @@ export class DeskHub {
    * other message is accepted; a reconnect with the same secret replaces the
    * old socket instead of running two.
    */
-  attach(deskId: string, socket: DeskSocket): boolean {
+  attach(deskId: string, socket: DeskSocket, visitor = 'local'): boolean {
     let existing = this.desks.get(deskId);
     if (!existing) {
+      if (!this.newDesks.hit(visitor, this.now()).allowed) {
+        socket.close(4029, 'new desk registration limit');
+        return false;
+      }
+      if (this.now() - this.lastSweep >= 1_000) this.sweep();
       if (this.desks.size >= this.maxDesks) {
         socket.close(4009, 'too many desks');
         return false;
@@ -145,24 +167,26 @@ export class DeskHub {
         deskId,
         name: 'Desk',
         socket: null,
-        connectedAt: null,
+        disconnectedAt: null,
         generation: 0,
+        capabilities: null,
       };
       this.desks.set(deskId, existing);
     }
     const entry = existing;
 
     const previous = entry.socket;
+    entry.generation = ++this.nextGeneration;
+    entry.socket = socket;
+    entry.disconnectedAt = null;
+    entry.capabilities = null;
+    const generation = entry.generation;
+
     if (previous && previous !== socket) {
-      this.failPending(deskId, new DeskOfflineError());
+      this.failPending(deskId, new DeskDeliveryUncertainError());
       previous.close(4001, 'replaced by a new connection');
       this.log(`[desk] replaced desk=${shortHash(deskId)}`);
     }
-
-    entry.generation += 1;
-    entry.socket = socket;
-    entry.connectedAt = this.now();
-    const generation = entry.generation;
 
     let greeted = false;
     const helloTimer = setTimeout(() => {
@@ -195,6 +219,7 @@ export class DeskHub {
         greeted = true;
         clearTimeout(helloTimer);
         entry.name = cleanDeskName(message.name);
+        entry.capabilities = readDeskCapabilities(message.capabilities);
         this.log(
           `[desk] online desk=${shortHash(deskId)} online=${this.onlineCount} total=${this.deskCount}`,
         );
@@ -207,7 +232,9 @@ export class DeskHub {
       clearTimeout(helloTimer);
       if (!isCurrent()) return;
       entry.socket = null;
-      this.failPending(deskId, new DeskOfflineError());
+      entry.disconnectedAt = this.now();
+      entry.capabilities = null;
+      this.failPending(deskId, new DeskDeliveryUncertainError());
       // A socket that never said hello and has no pairings is a ghost; drop it
       // so unauthenticated upgrade spam cannot fill the desk cap.
       if (!greeted && !this.pairing.deskHasState(deskId)) {
@@ -219,11 +246,23 @@ export class DeskHub {
     return true;
   }
 
+  sweep(): number {
+    this.lastSweep = this.now();
+    const stale = [...this.desks.values()].filter((entry) => entry.socket === null &&
+      entry.disconnectedAt !== null && this.lastSweep - entry.disconnectedAt >= this.disconnectGraceMs);
+    if (!stale.length) return 0;
+    const protectedIds = this.pairing.protectedDeskIds();
+    let removed = 0;
+    for (const entry of stale) {
+      if (!protectedIds.has(entry.deskId) && this.desks.delete(entry.deskId)) removed += 1;
+    }
+    return removed;
+  }
+
   private handleMessage(entry: DeskEntry, socket: DeskSocket, message: DeskToCloud): void {
     switch (message.type) {
       case 'hello':
-        entry.name = cleanDeskName(message.name);
-        return;
+        return; // capabilities are immutable for this connection
       case 'request-pair-code':
         this.sendPairCode(entry, socket, message.id);
         return;
@@ -302,15 +341,23 @@ export class DeskHub {
     return {
       deskId: entry.deskId,
       name: entry.name,
-      online: entry.socket?.isOpen() === true,
+      online: entry.socket?.isOpen() === true && entry.capabilities !== null,
     };
   }
 
-  /** Send one request and wait for its matching response. */
-  relay(deskId: string, request: RelayRequest): Promise<RelayResponse> {
+  /** Capture the connection before doing any guarded review work. */
+  connection(deskId: string): { generation: number; capabilities: ReadonlySet<DeskCapability> } | null {
+    const entry = this.desks.get(deskId);
+    if (!entry?.socket?.isOpen() || !entry.capabilities) return null;
+    return { generation: entry.generation, capabilities: entry.capabilities };
+  }
+
+  /** Send only on the connection checked by the caller, never on a replacement. */
+  relay(deskId: string, request: RelayRequest, generation?: number): Promise<RelayResponse> {
     const entry = this.desks.get(deskId);
     const socket = entry?.socket;
-    if (!socket || !socket.isOpen()) {
+    if (!entry || !socket?.isOpen() || !entry.capabilities ||
+        (generation !== undefined && generation !== entry.generation)) {
       return Promise.reject(new DeskOfflineError());
     }
     const id = request.id || newRequestId();
@@ -323,17 +370,17 @@ export class DeskHub {
       timer.unref?.();
       this.pending.set(id, { deskId, resolve, reject, timer });
       try {
-        this.send(socket, { type: 'request', request: relayed });
+        socket.send(JSON.stringify({ type: 'request', request: relayed }));
       } catch {
         clearTimeout(timer);
         this.pending.delete(id);
-        reject(new DeskOfflineError());
+        reject(new DeskDeliveryUncertainError());
       }
     });
   }
 
   stop(): void {
-    this.failPending('*', new DeskOfflineError());
+    this.failPending('*', new DeskDeliveryUncertainError());
     for (const entry of this.desks.values()) {
       try {
         entry.socket?.close(1001, 'server shutting down');

@@ -2,6 +2,10 @@
 // label), replies in-thread and marks the original read. Plain fetch, OAuth
 // token from GoogleAuth. Message bodies are never logged.
 
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { HttpError } from '../core/errors.js';
 import {
   ConnectorError,
   clampCount,
@@ -33,6 +37,7 @@ interface GmailMessage {
   threadId?: string;
   internalDate?: string;
   snippet?: string;
+  raw?: string;
   payload?: {
     headers?: GmailHeader[];
     mimeType?: string;
@@ -68,7 +73,49 @@ export interface GmailConnectorOptions {
   baseUrl?: string;
 }
 
-export class GmailConnector implements MailConnector, DraftConnector {
+export const GMAIL_OPEN = 'Open this draft in Gmail.';
+export const GMAIL_CHANGED = 'Draft changed. Review it again.';
+export const GMAIL_UNCONFIRMED = 'Send unconfirmed. Check Gmail.';
+const GMAIL_ERROR_CODES = {
+  [GMAIL_CHANGED]: 'changed',
+  [GMAIL_OPEN]: 'gmail_format',
+  [GMAIL_UNCONFIRMED]: 'gmail_send_unconfirmed',
+  'Draft already sent.': 'gmail_already_sent',
+  'Cannot safely send. Open Gmail.': 'gmail_send_guard',
+} as const;
+
+/** Core can return a safe message without the original error code. Restore it. */
+export function gmailSendFailure(value: unknown) {
+  const message = value instanceof Error ? value.message : value;
+  if (typeof message === 'string' && Object.hasOwn(GMAIL_ERROR_CODES, message)) {
+    return { error: message, code: GMAIL_ERROR_CODES[message as keyof typeof GMAIL_ERROR_CODES] };
+  }
+  if (value instanceof HttpError && (value.code === 'changed' || value.status === 404)) {
+    return { error: GMAIL_CHANGED, code: 'changed' as const };
+  }
+  return undefined;
+}
+
+const MAX_REVIEW_RAW = 512 * 1024;
+
+export interface GmailDraftSnapshot {
+  draft: DraftMessage;
+  /** Digest of the entire wire message plus draft/message/thread IDs. */
+  version: string;
+  // Undefined for mail whose MIME format Pinpoint cannot preserve.
+  raw?: string;
+  /** Exact address for confirmation, or 'you' for the verified main account. */
+  recipient?: string;
+}
+
+export interface ReviewedDraftConnector extends DraftConnector {
+  getReviewedDraft(id: string): Promise<GmailDraftSnapshot>;
+  sendReviewedDraft(
+    reviewed: GmailDraftSnapshot, body: string, dataDir: string,
+  ): Promise<{ id: string; threadId: string; link: string }>;
+}
+
+export class GmailConnector implements MailConnector, ReviewedDraftConnector {
   private readonly auth: AccessTokenProvider;
   private readonly fetchImpl: FetchLike;
   private readonly baseUrl: string;
@@ -147,7 +194,9 @@ export class GmailConnector implements MailConnector, DraftConnector {
       threadId: input.threadId,
     });
 
-    if (!sent.id) throw new ConnectorError('gmail', 'gmail send returned no message id');
+    if (typeof sent?.id !== 'string' || !sent.id.trim()) {
+      throw new HttpError(502, GMAIL_UNCONFIRMED, 'send_unconfirmed');
+    }
 
     // The reply is already delivered at this point. A failed "mark read" must
     // not make the caller retry and send a duplicate, so it is best-effort.
@@ -194,30 +243,101 @@ export class GmailConnector implements MailConnector, DraftConnector {
     return mapped;
   }
 
-  async updateDraft(draftId: string, body: string): Promise<{ id: string; link: string }> {
-    if (!draftId) throw new ConnectorError('gmail', 'draft has no id');
-    const current = await this.getDraft(draftId);
-    const raw = buildDraftRaw(current, body);
-    const saved = await this.send<{ id?: string }>(
-      `/users/me/drafts/${encodeURIComponent(draftId)}`,
-      { message: { raw: Buffer.from(raw, 'utf8').toString('base64url'), threadId: current.threadId } },
-      'PUT',
-    );
-    return { id: saved?.id ?? draftId, link: draftLink(draftId) };
+  private async getDraftWire(id: string, token?: string) {
+    const result = await this.get<GmailDraft>(`/users/me/drafts/${encodeURIComponent(id)}?format=raw`, token);
+    const message = result?.message;
+    if (result?.id !== id || typeof message?.id !== 'string' || !message.id ||
+        typeof message.threadId !== 'string' || !message.threadId) {
+      throw new HttpError(409, GMAIL_CHANGED, 'changed');
+    }
+    const raw = typeof message.raw === 'string' ? message.raw : undefined;
+    return { message, raw, version: reviewDigest(id, message.id, message.threadId, raw) };
   }
 
-  async sendDraft(draftId: string): Promise<{ id: string; threadId: string; link: string }> {
-    if (!draftId) throw new ConnectorError('gmail', 'draft has no id');
-    const sent = await this.post<{ id?: string; threadId?: string }>('/users/me/drafts/send', {
-      id: draftId,
+  private async mainAddress(token: string): Promise<string | undefined> {
+    const profile = await this.get<{ emailAddress?: string }>('/users/me/profile', token).catch(() => undefined);
+    const address = profile?.emailAddress;
+    return typeof address === 'string' && strictMailbox(address) === address ? address : undefined;
+  }
+
+  async getReviewedDraft(id: string): Promise<GmailDraftSnapshot> {
+    const token = await this.auth.accessToken();
+    const { message, raw, version } = await this.getDraftWire(id, token);
+    const mime = typeof raw === 'string' ? plainMime(raw) : null;
+    const account = mime && raw !== undefined ? await this.mainAddress(token) : undefined;
+    const recipient = mime && account ? visibleMailbox(mime.headers, account) : undefined;
+    if (!mime || raw === undefined || !recipient) {
+      // Preserve read-only access to unsupported drafts, but do not offer a
+      // write path unless we can reproduce the entire raw message.
+      return { draft: await this.getDraft(id), version };
+    }
+    const mapped = mapDraft({
+      id, message: { ...message, payload: {
+        headers: [...mime.headers].map(([name, value]) => ({ name, value })),
+      } },
+    }, id)!;
+    return { draft: { ...mapped, body: mime.body }, version, raw, recipient };
+  }
+
+  async sendReviewedDraft(reviewed: GmailDraftSnapshot, body: string, dataDir: string) {
+    const { id, messageId, threadId } = reviewed.draft;
+    const mime = reviewed.raw !== undefined ? plainMime(reviewed.raw) : null;
+    if (!mime || !dataDir || !reviewed.raw || !reviewed.recipient) throw new HttpError(409, GMAIL_OPEN, 'gmail_format');
+    if (reviewed.version !== reviewDigest(id, messageId, threadId, reviewed.raw) || mime.body !== reviewed.draft.body) {
+      throw new HttpError(409, GMAIL_CHANGED, 'changed');
+    }
+    const token = await this.auth.accessToken();
+    const account = await this.mainAddress(token);
+    const recipient = account && visibleMailbox(mime.headers, account);
+    if (!recipient) throw new HttpError(409, GMAIL_OPEN, 'gmail_format');
+    if (recipient !== reviewed.recipient) throw new HttpError(409, GMAIL_CHANGED, 'changed');
+    const raw = body === mime.body ? reviewed.raw : replacePlainBody(mime, body);
+    const journal = gmailSendJournal(dataDir, id);
+    assertGmailNotSent(dataDir, id);
+
+    // Compare every byte, as well as the Gmail revision and threading IDs.
+    // Any unsupported intervening change is stale, not a chance to rebuild it.
+    const current = await this.getDraftWire(id, token).catch((error: unknown) => {
+      if (error instanceof ConnectorError && error.status === 404) {
+        throw new HttpError(409, GMAIL_CHANGED, 'changed');
+      }
+      throw error;
     });
-    if (!sent?.id) throw new ConnectorError('gmail', 'gmail send returned no message id');
-    const threadId = sent.threadId ?? (await this.getDraft(draftId).catch(() => null))?.threadId ?? '';
-    return {
-      id: sent.id,
-      threadId,
-      link: threadId ? threadLink(threadId) : draftLink(draftId),
-    };
+    if (current.version !== reviewed.version || !current.raw ||
+        !Buffer.from(current.raw, 'base64url').equals(Buffer.from(reviewed.raw, 'base64url'))) {
+      throw new HttpError(409, GMAIL_CHANGED, 'changed');
+    }
+    const payload = JSON.stringify({ id, message: { raw, threadId } });
+    journal.reserve();
+    try {
+      // Google documents updating and sending the supplied raw message in
+      // one request: https://developers.google.com/workspace/gmail/api/guides/drafts#send-drafts
+      // Never send by ID alone, PUT first, follow redirects, or retry the POST.
+      const response = await this.fetchImpl(`${this.baseUrl}/users/me/drafts/send`, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20_000),
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: payload,
+      });
+      if (!response.ok) throw new Error('Gmail did not confirm the send.');
+      const sent = await response.json() as { id?: string; threadId?: string };
+      if (typeof sent?.id !== 'string' || !sent.id) throw new Error('Gmail did not confirm the send.');
+      journal.sent();
+      const actualThread = sent.threadId || threadId;
+      return { id: sent.id, threadId: actualThread, link: threadLink(actualThread) };
+    } catch {
+      // The durable reservation remains after both a timeout and a crash.
+      throw new HttpError(502, GMAIL_UNCONFIRMED, 'gmail_send_unconfirmed');
+    }
+  }
+
+  // Legacy DraftConnector methods are deliberately not write paths. Gmail
+  // review callers must supply an exact snapshot and use sendReviewedDraft.
+  async updateDraft(_id: string, _body: string): Promise<{ id: string; link: string }> {
+    throw new HttpError(409, GMAIL_OPEN, 'gmail_version_required');
+  }
+
+  async sendDraft(_id: string): Promise<{ id: string; threadId: string; link: string }> {
+    throw new HttpError(409, GMAIL_OPEN, 'gmail_version_required');
   }
 
   private async replyContext(
@@ -242,35 +362,206 @@ export class GmailConnector implements MailConnector, DraftConnector {
     }
   }
 
-  private async get<T>(path: string): Promise<T> {
-    return (await this.request<T>(path)) as T;
+  private async get<T>(path: string, token?: string): Promise<T> {
+    return (await this.request<T>(path, undefined, token)) as T;
   }
 
   private async post<T = unknown>(path: string, body: unknown): Promise<T> {
     return (await this.request<T>(path, body)) as T;
   }
 
-  private async send<T = unknown>(
-    path: string,
-    body: unknown,
-    method: 'POST' | 'PUT',
-  ): Promise<T> {
-    return (await this.request<T>(path, body, method)) as T;
-  }
-
   private async request<T>(
     path: string,
     body?: unknown,
-    method?: 'POST' | 'PUT',
+    accessToken?: string,
   ): Promise<T | null> {
-    const token = await this.auth.accessToken();
+    const token = accessToken ?? await this.auth.accessToken();
     return (await requestJson(this.fetchImpl, `${this.baseUrl}${path}`, {
-      method: method ?? (body === undefined ? 'GET' : 'POST'),
+      method: body === undefined ? 'GET' : 'POST',
       headers: { authorization: `Bearer ${token}` },
       body,
       label: 'gmail',
     })) as T | null;
   }
+}
+
+// Deliberately not a general RFC mailbox parser. Reject any address syntax
+// whose meaning Pinpoint cannot display literally and unambiguously.
+function strictMailbox(value: string): string | undefined {
+  const simpleName = /^([A-Za-z0-9][A-Za-z0-9 .'-]{0,62}|"[A-Za-z0-9][A-Za-z0-9 .'-]{0,62}") <([^<>]+)>$/.exec(value);
+  const address = simpleName?.[2] ?? value;
+  if (address.length > 254) return undefined;
+  const match = /^([A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*)@([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)$/.exec(address);
+  if (!match || match[1]!.length > 64 || match[2]!.split('.').some((label) => /^xn--/i.test(label))) return undefined;
+  return address;
+}
+
+function visibleMailbox(headers: ReadonlyMap<string, string>, account: string): string | undefined {
+  if (headers.has('cc') || headers.has('bcc') ||
+      [...headers.keys()].some((name) => name.startsWith('resent-'))) return undefined;
+  const to = strictMailbox(headers.get('to') ?? '');
+  if (!to) return undefined;
+  if (headers.has('from') && !strictMailbox(headers.get('from')!)) return undefined;
+  if (['reply-to', 'sender'].some((name) => headers.has(name) && strictMailbox(headers.get(name)!) !== account)) {
+    return undefined;
+  }
+  return to === account ? 'you' : to;
+}
+
+/** Parse only single-part plain text, with a lossless body decode. */
+function plainMime(raw: string) {
+  if (raw.length > Math.ceil(MAX_REVIEW_RAW * 4 / 3) + 4 ||
+      !/^[a-z0-9_-]+={0,2}$/i.test(raw)) return null;
+  const bytes = Buffer.from(raw, 'base64url');
+  if (bytes.toString('base64url') !== raw.replace(/=+$/, '')) return null;
+  const wire = bytes.toString('latin1');
+  const separator = /\r\n\r\n|\n\n/.exec(wire);
+  if (!separator) return null;
+  const head = bytes.subarray(0, separator.index + separator[0].length);
+  const eol = separator[0].startsWith('\r') ? '\r\n' : '\n';
+  const headers = new Map<string, string>();
+  let current: string | undefined;
+  for (const line of wire.slice(0, separator.index).split(eol)) {
+    if (/[^\t\x20-\x7e\x80-\xff]/u.test(line)) return null;
+    if (/^[ \t]/.test(line) && current) {
+      headers.set(current, `${headers.get(current)} ${line.trim()}`);
+      continue;
+    }
+    const field = /^([!-9;-~]+):[ \t]*(.*)$/.exec(line);
+    if (!field) return null;
+    current = field[1]!.toLowerCase();
+    if (headers.has(current)) return null;
+    if (current.startsWith('content-') && current !== 'content-type' &&
+        current !== 'content-transfer-encoding') return null;
+    headers.set(current, field[2]!.trim());
+  }
+  const type = headers.get('content-type') ?? 'text/plain';
+  const charsetMatch = /^text\/plain(?:\s*;\s*charset\s*=\s*(?:"(utf-8|us-ascii)"|(utf-8|us-ascii)))?$/i.exec(type);
+  if (!charsetMatch || (headers.has('mime-version') && headers.get('mime-version') !== '1.0')) return null;
+  if (![headers.get('to'), headers.get('cc'), headers.get('bcc')].some(Boolean) ||
+      [...headers.keys()].some((name) => name.startsWith('resent-'))) return null;
+  const charset = (charsetMatch[1] ?? charsetMatch[2])?.toLowerCase() ?? 'us-ascii';
+  const encoding = (headers.get('content-transfer-encoding') ?? '7bit').toLowerCase();
+  const encoded = wire.slice(head.length);
+  let decoded: Buffer;
+  if (encoding === 'base64') {
+    if (/[^a-z0-9+/=\r\n]/i.test(encoded)) return null;
+    const compact = encoded.replace(/[\r\n]/g, '');
+    decoded = Buffer.from(compact, 'base64');
+    if (decoded.toString('base64') !== compact) return null;
+  } else if (encoding === 'quoted-printable') {
+    if (/[^\t\r\n\x20-\x7e]/.test(encoded) || /=(?![0-9a-f]{2}|\r?\n)/i.test(encoded)) return null;
+    decoded = Buffer.from(encoded.replace(/=\r?\n/g, '')
+      .replace(/=([0-9a-f]{2})/gi, (_match, hex: string) => String.fromCharCode(parseInt(hex, 16))), 'latin1');
+  } else if (encoding === '7bit' || encoding === '8bit') {
+    if (encoding === '7bit' && /[^\x00-\x7f]/.test(encoded)) return null;
+    decoded = bytes.subarray(head.length);
+  } else {
+    return null;
+  }
+  const body = decoded.toString('utf8');
+  if (!Buffer.from(body, 'utf8').equals(decoded) || !plainTextBody(body, charset)) return null;
+  return { head, headers, eol, charset, encoding, body };
+}
+
+type PlainMime = NonNullable<ReturnType<typeof plainMime>>;
+
+function plainTextBody(body: string, charset: string): boolean {
+  return !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]|\r(?!\n)/u.test(body) &&
+    (charset !== 'us-ascii' || /^[\x00-\x7f]*$/.test(body)) &&
+    Buffer.from(body, 'utf8').toString('utf8') === body;
+}
+
+function replacePlainBody(mime: PlainMime, body: string): string {
+  if (!plainTextBody(body, mime.charset) || (mime.encoding === '7bit' && /[^\x00-\x7f]/.test(body))) {
+    throw new HttpError(409, GMAIL_OPEN, 'gmail_format');
+  }
+  const decoded = Buffer.from(body, 'utf8');
+  let wire: Buffer;
+  if (mime.encoding === 'base64') {
+    wire = Buffer.from(decoded.toString('base64').match(/.{1,76}/g)?.join(mime.eol) ?? '', 'ascii');
+  } else if (mime.encoding === 'quoted-printable') {
+    // Encode non-ASCII and whitespace; encode newlines too, so the decoded
+    // bytes remain exact even when the MIME's line endings differ from the body.
+    const lines: string[] = [];
+    let line = '';
+    for (const byte of decoded) {
+      const unit = byte >= 33 && byte <= 126 && byte !== 61
+        ? String.fromCharCode(byte) : `=${byte.toString(16).toUpperCase().padStart(2, '0')}`;
+      if (line.length + unit.length > 75) {
+        lines.push(line + '=');
+        line = '';
+      }
+      line += unit;
+    }
+    lines.push(line);
+    wire = Buffer.from(lines.join(mime.eol), 'ascii');
+  } else {
+    // RFC mail line limit. Do not fold user's text to stay under it.
+    if (body.split(/\r?\n/).some((line) => Buffer.byteLength(line, 'utf8') > 998)) {
+      throw new HttpError(409, GMAIL_OPEN, 'gmail_format');
+    }
+    wire = decoded;
+  }
+  if (mime.head.length + wire.length > MAX_REVIEW_RAW) throw new HttpError(409, GMAIL_OPEN, 'gmail_format');
+  return Buffer.concat([mime.head, wire]).toString('base64url');
+}
+
+function reviewDigest(id: string, messageId: string, threadId: string, raw?: string): string {
+  return createHash('sha256').update(JSON.stringify([id, messageId, threadId, raw])).digest('hex');
+}
+
+export function assertGmailNotSent(dataDir: string, draftId: string): void {
+  const previous = gmailSendJournal(dataDir, draftId).state();
+  if (previous === 'sent') throw new HttpError(409, 'Draft already sent.', 'gmail_already_sent');
+  if (previous) throw new HttpError(409, GMAIL_UNCONFIRMED, 'gmail_send_unconfirmed');
+}
+
+function gmailSendJournal(dataDir: string, draftId: string) {
+  const dir = path.join(dataDir, 'gmail-send-receipts');
+  const file = path.join(dir, createHash('sha256').update(draftId).digest('hex'));
+  const flags = fs.constants;
+  const syncDir = () => {
+    const fd = fs.openSync(dir, flags.O_RDONLY | flags.O_NOFOLLOW);
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  };
+  return {
+    state(): 'sent' | 'pending' | null {
+      try {
+        const fd = fs.openSync(file, flags.O_RDONLY | flags.O_NOFOLLOW | flags.O_NONBLOCK);
+        try {
+          const byte = Buffer.alloc(1);
+          return fs.fstatSync(fd).size === 1 && fs.readSync(fd, byte, 0, 1, 0) === 1 && byte[0] === 83 ? 'sent' : 'pending';
+        } finally { fs.closeSync(fd); }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw new HttpError(409, GMAIL_UNCONFIRMED, 'gmail_send_unconfirmed');
+      }
+    },
+    reserve() {
+      try {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        if (!fs.lstatSync(dir).isDirectory()) throw new Error('Invalid send journal');
+        fs.chmodSync(dir, 0o700);
+        // The empty file means pending. Exclusivity works across processes.
+        const fd = fs.openSync(file, flags.O_CREAT | flags.O_EXCL | flags.O_WRONLY | flags.O_NOFOLLOW, 0o600);
+        try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        syncDir();
+        // Make the journal directory entry itself durable on first use.
+        const parent = fs.openSync(dataDir, flags.O_RDONLY);
+        try { fs.fsyncSync(parent); } finally { fs.closeSync(parent); }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new HttpError(409, GMAIL_UNCONFIRMED, 'gmail_send_unconfirmed');
+        }
+        throw new HttpError(503, 'Cannot safely send. Open Gmail.', 'gmail_send_guard');
+      }
+    },
+    sent() {
+      const fd = fs.openSync(file, flags.O_WRONLY | flags.O_NOFOLLOW);
+      try { fs.writeSync(fd, 'S'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    },
+  };
 }
 
 function threadLink(threadId: string): string {
@@ -296,10 +587,10 @@ function mapDraft(draft: GmailDraft, fallbackId: string): DraftMessage | null {
   const headers = headerMap(message.payload?.headers);
   const threadId = message.threadId ?? '';
   const receivedMs = Number(message.internalDate);
-  const updatedAt =
-    Number.isFinite(receivedMs) && receivedMs > 0
-      ? new Date(receivedMs).toISOString()
-      : new Date(headers.date ? Date.parse(headers.date) : Date.now()).toISOString();
+  const date = new Date(
+    Number.isFinite(receivedMs) && receivedMs > 0 ? receivedMs : Date.parse(headers.date ?? ''),
+  );
+  const updatedAt = Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
   return {
     id: draft.id ?? fallbackId,
     messageId: message.id ?? '',
@@ -310,25 +601,9 @@ function mapDraft(draft: GmailDraft, fallbackId: string): DraftMessage | null {
     ...(headers.bcc ? { bcc: headers.bcc } : {}),
     subject: headers.subject ?? '(no subject)',
     body: extractBody(message.payload),
-    updatedAt: Number.isNaN(Date.parse(updatedAt)) ? new Date().toISOString() : updatedAt,
+    updatedAt,
     link: draftLink(draft.id ?? fallbackId),
   };
-}
-
-/** Rebuild a plain-text draft with the same recipient, subject and thread. */
-function buildDraftRaw(draft: DraftMessage, body: string): string {
-  const lines = [`To: ${sanitizeHeader(draft.to)}`];
-  if (draft.cc) lines.push(`Cc: ${sanitizeHeader(draft.cc)}`);
-  if (draft.bcc) lines.push(`Bcc: ${sanitizeHeader(draft.bcc)}`);
-  lines.push(
-    `Subject: ${sanitizeHeader(draft.subject)}`,
-    'MIME-Version: 1.0',
-    'Content-Type: text/plain; charset="UTF-8"',
-    'Content-Transfer-Encoding: 8bit',
-    '',
-    normalizeNewlines(body),
-  );
-  return lines.join('\r\n');
 }
 
 function sanitizeHeader(value: string): string {

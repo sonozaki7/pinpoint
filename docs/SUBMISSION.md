@@ -8,21 +8,19 @@ Pinpoint
 
 ## Tagline
 
-The attention layer for your AI agents, on Even G2 + R1.
+Read, reply to and steer your agents on Even G2.
 
-(Alternative, 50 characters: *Point at the line. Say the fix. Silence agrees.*)
+## Short description (limit 300 words; 253 words)
 
-## Short description (limit 300 words; 299 words)
+When you step away from your computer, your coding agents keep working. Pinpoint lets you read their answers and respond on Even G2 glasses with the R1 ring. You don't have to approve a plan based on a summary.
 
-AI agents do real work all day but still need a person several times a day. Their tools are text-heavy and offer approve or decline. With many projects running, you lose track, miss the moment an agent needs you, and miss the one wrong detail in a plan you approved.
+Tap to open an agent's answer. Long answers with headings start with an outline, then still pages turn automatically at your chosen pace. Reading to the end takes no more gestures. Jump to any section from the outline; if you skip pages, the decision screen tells you how many weren't shown.
 
-Pinpoint is the attention layer for your agents on Even G2 + R1. It shows only what needs you, with a glance status ("2 need you · 3 working") and a "since you looked" catch-up. It sorts long output down to the decisions: "7 steps · 1 needs you", with a grounded reason on the flagged line, such as "Can't be undone: every customer must sign in again". Point at the line with the ring and say the fix; silence means agree. Ask a question and get the exact source sentence; hand off a new task in one spoken sentence.
+To request a change, tap once, swipe to the exact sentence, tap again and speak. Pinpoint sends your words and the quoted sentence to the T3 Code thread. You can also reply, approve the exact version you read, or open Live to see recent progress and steer a supported running agent. A receipt says whether your instruction steered the run, started a new one or was queued only when T3 confirms it.
 
-Your words land where they belong: the agent's T3 Code thread (Codex or Claude Code), a Notion comment on the exact block, the Gmail sentence edited in place, a Telegram quote-reply. Pinpoint never writes a reply from nothing; it reviews work that exists. Each flow takes fewer gestures than a phone, and tests enforce that: a flagged mistake takes 3 taps and 1 spoken sentence. A send from the glasses has a 5 second undo; a Gmail send from Telegram asks for confirmation on the phone first.
+Notion and Gmail use the same gestures. A Notion note becomes a comment on its matching block. In Gmail, you can correct a sentence and send the reviewed version of a supported plain-text draft with one visible recipient. Use Gmail for other drafts. Telegram can carry alerts and review receipts.
 
-It works out of the box on a sample workspace through Pinpoint Cloud, and pairs with your own computer in three steps. It is for developers running agents across projects, and for anyone with an assistant drafting emails and plans.
-
-Built and tested in Even's official simulator; no G2 hardware was available. Open source (MIT); prior work is disclosed in the README.
+Try fictional work in Even's official simulator, or pair your computer to use your own accounts. We tested the glasses app in the official simulator. We haven't tested on physical G2 glasses or an R1 ring. Pinpoint is open source (MIT).
 
 ## Tracks
 
@@ -33,13 +31,13 @@ Why both: the work comes from AI assistants (T3 Code, Notion, Gmail); Telegram i
 
 ## Special prize note: Best Telegram integration
 
-Telegram is a first-class surface, not a notification hook. Each task, Notion page or Gmail draft gets its own topic in a private forum group, with a status icon in the topic list (❗ needs you, ✅ reviewed, ‼ failed). The topic holds one notifying card with buttons (Agree all, Approve, Send as written with a phone confirmation, answer buttons for an agent's question), the full text collapsed, one **quote-reply on the exact sentence** for each note you spoke on the glasses, and a receipt that links to where it landed (the agent thread, the Notion block, the sent email). "Read on phone" from the glasses posts the paragraph around the line you are on. Tested against a real bot; a dry-run mode runs the same code with no bot. Details: [telegram-setup.md](telegram-setup.md). Real-bot screenshots: [`demo/film/public/proof/telegram-v2-*.png`](demo/film/public/proof/).
+Telegram is an optional companion in a private group. It creates a topic for each review item and posts an alert card, the source text, review notes and receipts. Where Telegram accepts the quote, a note appears as a quote-reply; otherwise it appears as a regular reply. **Read on phone** brings the surrounding text to the group. Gmail's **Send as written** is offered only for supported drafts when a list of allowed Telegram users is configured. The allowed user who starts it must confirm the reviewed version separately. See [Telegram setup](telegram-setup.md).
 
 ## Demo video
 
-- Primary: https://pinpoint.qolso.com/media/pinpoint-demo.mp4
-- Full quality, on the GitHub release: https://github.com/sonozaki7/pinpoint/releases/download/v1.1.0/pinpoint-demo-final.mp4
-- Video URL for the form: https://pinpoint.qolso.com/media/pinpoint-demo.mp4 (2:44, plays in the browser)
+https://pinpoint.qolso.com/media/pinpoint-demo.mp4
+
+<!-- LEAD:VIDEO -->
 
 ## Repository
 
@@ -51,24 +49,28 @@ https://pinpoint.qolso.com (the page includes a try-it simulator). Cloud API: ht
 
 ## App package
 
-`apps/glasses/pinpoint.ehpk`, also attached to the release: https://github.com/sonozaki7/pinpoint/releases/tag/v1.1.0. Build it with `npm --prefix apps/glasses run pack`. Package id `com.sonozaki7.pinpoint`, version 1.1.0, SDK 0.0.16.
+Build `apps/glasses/pinpoint.ehpk` with `npm --prefix apps/glasses run pack`. Package ID: `com.sonozaki7.pinpoint`; version: 1.2.0; minimum SDK: 0.0.16. Release: https://github.com/sonozaki7/pinpoint/releases/tag/v1.2.0
+
+<!-- LEAD:PACKAGE -->
 
 ## How to test (for judges)
 
-**Fastest (no install, 1 minute):** open https://pinpoint.qolso.com and use the simulator on the page. It runs the real glasses app with a virtual R1 ring and real voice, on a private sample workspace.
+**Browser sample:** open https://pinpoint.qolso.com for a fictional point-review sample. It does not exercise the 1.2.0 reader or Live controls below.
 
-1. Open the item that needs you. The cursor is already on the flagged line.
-2. Tap, say a fix ("Don't log everyone out, migrate the sessions"). It stops by itself.
-3. Tap the send row. You have 5 seconds to undo. Your inbox moves to the next item.
-4. Hold the menu → Ask, and say "How many sessions are affected?". Check the answer's quote against the text.
+**Official Even Hub simulator:** from the 1.2.0 source, run `npm run demo` and, in a second terminal, `npm --prefix apps/glasses run simulator -- 'http://127.0.0.1:4173/?mock=1&sample=1'`. Requires Node.js 22.13 or newer; no account keys are needed. This offline sample simulates speech recognition and sends.
 
-**Official Even Hub simulator:** `git clone https://github.com/sonozaki7/pinpoint && cd pinpoint && npm run demo`, then in a second terminal `npm --prefix apps/glasses run simulator -- http://127.0.0.1:4173`. Needs Node.js 22.13 or newer. No keys.
+1. Open **Import retry plan**. Let the outline turn into still pages, or swipe to a heading and tap to jump there.
+2. Tap, swipe to a sentence and tap again to speak a correction. Check that the note appears next to the selected passage.
+3. Finish reading and look for any pages **not shown** at Decide. Choose **Send changes** to try the five-second undo window.
+4. Open **Importer tests** to try **Live** and **Steer now**. Sample progress and receipts are simulated.
 
-**Real G2:** scan the QR at https://pinpoint.qolso.com/app/ from the Even app's Even Hub tab (developer section → Scan QR), or load the `.ehpk`. Needs Even app 2.2.10 or newer, with your Even account signed in at hub.evenrealities.com and the app restarted once. QR builds stop when the phone locks (Even's documented dev-mode limit); keep the phone awake. The app starts on its own sample workspace through Pinpoint Cloud, so nothing else is needed.
+We've tested the glasses app in Even's official simulator, not on physical G2 glasses or an R1 ring.
 
-**With your own agents:** `cd apps/server && npm install && npm run desk`, then enter the printed code in the Pinpoint phone page (**Connect your computer**). See [desk-pairing.md](desk-pairing.md). Needs T3 Code running and `T3_PROJECTS` set; Notion and Gmail need your own tokens ([connectors.md](connectors.md)).
+**Physical G2 install paths (not tested):** load the package through Even Hub or use the [QR page](https://pinpoint.qolso.com/app/) from the Even app's developer section. See [device readiness](device-readiness.md) for the documented requirements.
 
-**Automated checks:** `npm run check` passes: 340 server tests in 24 files, 118 glasses tests, the browser and SDK-transport check, and 14 fixture decks (82 points, 1,564 quote and layout checks). The package command `npm --prefix apps/glasses run pack` builds `apps/glasses/pinpoint.ehpk` (80,184 bytes).
+**Your own agents:** follow [desk pairing](desk-pairing.md). Start the 1.2.0 desk on the computer running T3 Code and choose which T3 projects it can use. Notion and Gmail need separate [connector setup](connectors.md).
+
+**Automated checks:** the combined code passed 513 server tests, 205 glasses tests, the UI checks, and 14 fixture decks (1,564 checks). These are not tests of physical glasses or proof of delivery to a connected account.
 
 ## Team
 
@@ -78,17 +80,17 @@ AI coding agents (Claude Code, Codex, OpenCode with DeepSeek) were used to write
 
 ## Prior work disclosure
 
-The repository's first commit imports three pieces of the author's earlier **Agent Relay** project (MIT, built Nov 6–8, 2026), unchanged: the Even Hub app scaffold (`apps/glasses`), the Remotion film project (`demo/film`) and a read-only T3 status bridge (`reference/agent-relay-bridge`). Everything committed afterwards was built Nov 23–29, 2026. [PRIOR_WORK.md](../PRIOR_WORK.md).
+The repository's first commit imports three pieces of the author's earlier **Agent Relay** project (MIT, built Nov 6–8, 2026), unchanged: the Even Hub app scaffold (`apps/glasses`), the Remotion film project (`demo/film`) and a read-only T3 status bridge (`reference/agent-relay-bridge`). The imported pieces are prior work; the rest of the project is the hackathon build. [PRIOR_WORK.md](../PRIOR_WORK.md).
 
 ## Feature requests (up to 5)
 
 Short form for the form field; full text in [FEATURE_REQUESTS.md](FEATURE_REQUESTS.md).
 
 1. **Even Hub SDK: a glanceable alert while the plugin is not focused.** Plugins get no push notifications, so an app whose job is "tell me when something needs me" must borrow another app's notifications.
-2. **Even Hub: an on-device or hosted AI API, speech-to-text first.** Every voice app now runs and pays for its own transcription server.
+2. **Even Hub: an on-device or hosted AI API, speech-to-text first.** Pinpoint currently routes audio to a server for transcription.
 3. **Even Hub SDK: a guaranteed `eventSource` (ring, right temple, left temple) on every input event, including long press.** Docs and SDK types disagree today, and the simulator cannot show the difference.
-4. **Even Hub SDK: range emphasis and rich text inside a text container.** Brightness is per container and a page holds 8, so a cited sentence cannot be marked inside a paragraph without rebuilding the page.
-5. **Even Hub: a shareable private install link and a published review time.** Today a judge needs a tester invitation or a QR build that dies when the phone locks.
+4. **Even Hub SDK: range emphasis and rich text inside a text container.** Pinpoint draws its own selection marker because the SDK doesn't give it native emphasis for a range inside a line.
+5. **Even Hub: a shareable private install link and a published review time.** The documented options require a tester invitation or a QR session that ends when the phone locks.
 
 ## Other fields
 
@@ -97,11 +99,11 @@ Short form for the form field; full text in [FEATURE_REQUESTS.md](FEATURE_REQUES
 | Category / tags | AI, Productivity, Telegram, Notion, Gmail, AI agents, Voice |
 | Logo | `brand/pinpoint-avatar-512.png` (24×24 Hub icon: `apps/glasses/icon-24.png`) |
 | Cover image | `apps/site/media/og.png` (1200×630) |
-| Screenshots | 3 frames from the final film in `docs/media/` (`shot-1-glance.jpg`, `shot-2-why.jpg`, `shot-3-in-place.jpg`), the website inbox (`docs/media/pinpoint-inbox.png`), 1 Telegram topic (`demo/film/public/proof/telegram-v2-card.png`), 1 Notion comment ([`demo/film/public/proof/notion-comment.png`](demo/film/public/proof/notion-comment.png)) |
+| Screenshots | Use verified 1.2.0 simulator captures. Label them as simulator images. |
 | License | MIT |
 | Contact | Discord (see checklist) |
 
 ## Notes for the lead
 
-- The old long description (384 words) is retired. If the form has a "details" field longer than 300 words, reuse the sections of the README: Why, What it does, Integrations, Honest notes.
-- Do not claim hardware testing anywhere. Say "Even's official simulator".
+- If the form has a longer details field, use the [README](../README.md) sections on reading and actions.
+- Keep the browser sample, Even's official simulator and physical hardware separate when describing verification.

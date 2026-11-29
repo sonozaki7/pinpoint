@@ -18,7 +18,7 @@ import {
 } from "@evenrealities/even_hub_sdk";
 import type { PageModel } from "./display";
 import { decodeInput, type Input } from "./events";
-import { iconLayoutFor, imageSignature, type ImageBox } from "./iconlayout";
+import { gestureFooter, iconLayoutFor, imageSignature, threadLayout, type ImageBox } from "./iconlayout";
 
 /** `text` is the words-only layout (always works); `icons` adds image containers with the icon layer. */
 export type LayoutMode = "text" | "icons";
@@ -67,7 +67,8 @@ function textLayoutFor(page: PageModel): PageLayout {
       return {
         text: [
           header(page, 1, 8, 56),
-          { name: "footer", id: 3, content: page.footer, brightness: 2, x: 16, y: 252, width: 544, height: 30 },
+          ...(page.cues ? gestureFooter(page, false, 3, 0).text :
+            [{ name: "footer", id: 3, content: page.footer, brightness: 2, x: 16, y: 252, width: 544, height: 30 }]),
         ],
         list: { items: page.list },
       };
@@ -80,16 +81,13 @@ function textLayoutFor(page: PageModel): PageLayout {
           name: "message", id: 3, content: page.message ?? "", brightness: 3,
           x: 20, y: 96, width: 536, height: 128, border: true,
         },
-        { name: "footer", id: 4, content: page.footer, brightness: 2, x: 16, y: 252, width: 544, height: 30 },
+        ...(page.cues ? gestureFooter(page, false, 4, 0).text :
+          [{ name: "footer", id: 4, content: page.footer, brightness: 2, x: 16, y: 252, width: 544, height: 30 }]),
       ],
     };
   }
 
-  if (page.kind === "reader") {
-    return {text:[{...CAPTURE,id:1},header(page,2,6,55),
-      {name:"pane",id:3,content:page.pane??"",brightness:4,x:18,y:74,width:540,height:162,padding:0},
-      {name:"footer",id:4,content:page.footer,brightness:2,x:18,y:252,width:540,height:28}]};
-  }
+  if (page.body) return { text: threadLayout(page, false).text };
 
   if (page.kind === "review") {
     const boxes: TextBox[] = [
@@ -186,7 +184,7 @@ function toList(page: PageModel): ListContainerProperty[] {
     xPosition: 16,
     yPosition: 70,
     width: 544,
-    height: 174,
+    height: page.cues ? 149 : 174,
     containerID: 2,
     containerName: "list",
     isEventCapture: 1,
@@ -230,18 +228,14 @@ export function rebuildLayout(page: PageModel, mode: LayoutMode = "text"): Rebui
 }
 
 function shapeOf(page: PageModel, layout: PageLayout): string {
-  if (layout.images) {
-    // Icon layout: any change in which containers exist, or how big the images are, needs a rebuild.
-    const names = layout.text.map((box) => box.name).join(",");
-    const sizes = layout.images.map((box) => `${box.name}${box.width}x${box.height}`).join(",");
-    return `${page.kind}:icons:${names}|${sizes}`;
-  }
-  const shape = page.list
-    ? `list${page.list.length}`
-    : page.message !== undefined
-      ? `message${page.message.length}`
-      : `rows${page.rows.length}`;
-  return `${page.kind}:${shape}`;
+  // A change in grouped text geometry needs a rebuild, not only text upgrades.
+  const key = (box: { name: string; x: number; y: number; width: number; height: number }) =>
+    `${box.name}:${box.x},${box.y},${box.width},${box.height}`;
+  return `${page.kind}:${layout.list?.items.length ?? "-"}:${layout.text.map(key).join("|")}:${layout.images?.map(key).join("|") ?? "-"}`;
+}
+
+function menuSignature(page: PageModel): string {
+  return page.menu.map(item => `${item.id}:${item.label}`).join("\u0001");
 }
 
 function fullSignature(page: PageModel, layout: PageLayout): string {
@@ -253,6 +247,7 @@ function fullSignature(page: PageModel, layout: PageLayout): string {
     page.message ?? "",
     page.rows.map((row) => `${row.brightness}:${row.text}`).join("\u0001"),
     page.pane ?? "",
+    page.body?.map(line => `${line.brightness}:${line.text}`).join("\u0001") ?? "",
     page.footer,
     page.menu.map((item) => `${item.id}:${item.label}`).join("\u0001"),
     layout.images
@@ -343,6 +338,7 @@ export async function connectEven(
   }
   const initialLayout = layoutFor(initial);
   let shape = shapeOf(initial, initialLayout);
+  let menuShape = menuSignature(initial);
   let full = fullSignature(initial, initialLayout);
   let signatures = new Map(initialLayout.text.map((box) => [box.name, signature(box)]));
   const imageSigs = new Map<string, string>();
@@ -414,6 +410,7 @@ export async function connectEven(
     const ok = await bridge.rebuildPageContainer(rebuildLayout(page, mode));
     if (!ok) throw new Error("Even Hub rejected the page rebuild");
     shape = shapeOf(page, layout);
+    menuShape = menuSignature(page);
     full = fullSignature(page, layout);
     signatures = new Map(layout.text.map((box) => [box.name, signature(box)]));
     imageSigs.clear();
@@ -438,7 +435,7 @@ export async function connectEven(
     if (!force && nextFull === full) return;
     const nextShape = shapeOf(page, layout);
     // The native list cannot be edited in place, so the words-only inbox is always rebuilt.
-    const mustRebuild = force || nextShape !== shape || (!layout.images && page.kind === "inbox");
+    const mustRebuild = force || nextShape !== shape || menuSignature(page) !== menuShape || (!layout.images && page.kind === "inbox");
     if (mustRebuild) {
       await rebuild(page, layout);
       await sendImages(layout.images);

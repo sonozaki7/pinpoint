@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { GmailConnector, stripQuotedHistory } from '../src/connectors/gmail.js';
 import type { AccessTokenProvider } from '../src/connectors/types.js';
 
@@ -170,6 +170,24 @@ describe('GmailConnector.sendReply', () => {
     });
   });
 
+  it.each([
+    ['lost response', async () => {throw new TypeError('reply lost');}],
+    ['5xx', async () => jsonResponse({error:'unavailable'},503)],
+    ['unreadable acknowledgement', async () => new Response('not JSON')],
+    ['no message id', async () => jsonResponse({})],
+    ['redirect', async () => new Response(null,{status:307,headers:{Location:'/another-path'}})],
+  ] as const)('does not repeat the shared-helper Gmail write after %s', async (_case,reply) => {
+    const fetchImpl=vi.fn<typeof fetch>(async (_url,init)=>init?.method==='GET' ? jsonResponse({}) : reply());
+    const gmail=new GmailConnector({auth,fetchImpl});
+    await expect(gmail.sendReply({threadId:'fixture',messageId:'message',to:'fixture@example.invalid',
+      subject:'Fixture',body:'Test body'})).rejects.toMatchObject({
+      code:'send_unconfirmed',message:'Send unconfirmed. Check Gmail.',
+    });
+    const writes=fetchImpl.mock.calls.filter(([,init])=>init?.method==='POST');
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.[1]?.redirect).toBe('error');
+  });
+
   it('does not let a failed mark-read turn a delivered reply into an error', async () => {
     const fetchImpl = (async (input: string | URL | Request) => {
       const url = String(input);
@@ -254,59 +272,14 @@ describe('GmailConnector drafts', () => {
     expect(calls[0]).toContain('maxResults=5');
   });
 
-  it('updates the draft body in place, keeping To, Subject and thread', async () => {
-    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
-    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-      const url = String(input);
-      calls.push({
-        url,
-        method: init?.method ?? 'GET',
-        body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
-      });
-      if (url.includes('/users/me/drafts/d1?format=full')) {
-        return jsonResponse(draftPayload('We agree to net-60 terms.'));
-      }
-      if (url.endsWith('/users/me/drafts/d1') && init?.method === 'PUT') {
-        return jsonResponse({ id: 'd1' });
-      }
-      return jsonResponse({}, 404);
-    }) as unknown as typeof fetch;
-
-    const gmail = new GmailConnector({ auth, fetchImpl });
-    const result = await gmail.updateDraft('d1', 'We agree to net-45 terms.');
-    expect(result).toEqual({
-      id: 'd1',
-      link: 'https://mail.google.com/mail/u/0/#drafts/d1',
-    });
-
-    const put = calls.find((call) => call.method === 'PUT');
-    expect(put).toBeDefined();
-    const payload = put!.body as { message: { raw: string; threadId: string } };
-    expect(payload.message.threadId).toBe('t1');
-    const raw = Buffer.from(payload.message.raw, 'base64url').toString('utf8');
-    expect(raw).toContain('To: Priya Shah <priya@acme.example>');
-    expect(raw).toContain('Subject: Re: Acme contract - net-45 terms');
-    expect(raw).toContain('We agree to net-45 terms.');
-  });
-
-  it('sends the stored draft and returns its thread link', async () => {
-    const calls: string[] = [];
-    const fetchImpl = (async (input: string | URL | Request) => {
-      const url = String(input);
-      calls.push(url);
-      if (url.endsWith('/users/me/drafts/send')) {
-        return jsonResponse({ id: 'sent-1', threadId: 't1' });
-      }
-      return jsonResponse({}, 404);
-    }) as unknown as typeof fetch;
-
-    const gmail = new GmailConnector({ auth, fetchImpl });
-    const result = await gmail.sendDraft('d1');
-    expect(result).toEqual({
-      id: 'sent-1',
-      threadId: 't1',
-      link: 'https://mail.google.com/mail/u/0/#all/t1',
-    });
-    expect(calls[0]).toContain('/drafts/send');
+  it('does not allow a caller to update or send by draft ID without a reviewed snapshot', async () => {
+    let requested = 0;
+    const gmail = new GmailConnector({ auth, fetchImpl: async () => {
+      requested += 1;
+      return jsonResponse({});
+    } });
+    await expect(gmail.updateDraft('fixture', 'Replacement.')).rejects.toThrow('Open this draft in Gmail.');
+    await expect(gmail.sendDraft('fixture')).rejects.toThrow('Open this draft in Gmail.');
+    expect(requested).toBe(0);
   });
 });

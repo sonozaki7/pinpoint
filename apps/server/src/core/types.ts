@@ -7,6 +7,9 @@ import type {
   ReviewDraft,
   TaskResult,
   ThreadAttention,
+  ThreadLive,
+  ThreadMessageInput,
+  ThreadMessageResult,
 } from '../../../../shared/contract.js';
 
 /** One addressable block in a review source (a Notion paragraph, heading, ...). */
@@ -45,6 +48,7 @@ export interface AttentionSource {
   kind: 'plan' | 'reply' | 'question';
   question?: {
     requestId: string;
+    version?: string; // hash of the provider's exact question and choice values
     questions: { id: string; question: string; options: string[] }[];
   };
   app?: AppId;
@@ -64,12 +68,18 @@ export interface AttentionThread {
   updatedAt: string;
   /** Which surface produced the work; absent means T3. */
   app?: AppId;
+  kind?: 'working';
+  runId?: string;
+  startedAt?: string;
+  hasOutput?: boolean;
 }
 
 /** Extra delivery options for a message sent to T3 (plan approval, SPEC §6). */
 export interface SendOptions {
   /** T3 plan id the message reviews; T3 records it as the run's source plan. */
   sourcePlanId?: string;
+  /** Recheck this exact output again just before sending a quoted sentence. */
+  expectedSource?: Pick<AttentionSource, 'sourceMessageId' | 'text'>;
 }
 
 /** One thing an agent did that the user has not looked at yet (catch-up input). */
@@ -87,8 +97,17 @@ export interface AgentUpdate {
 /** SPEC §6. Implemented in src/t3, loaded dynamically by src/core/loaders.ts. */
 export interface T3Client {
   listAttention(): Promise<AttentionThread[]>;
+  assertAllowedThread?(threadId: string, fresh?: boolean): Promise<void>;
+  threadMessage?(
+    threadId: string, input: ThreadMessageInput, deviceId: string, requestKey?: string,
+  ): Promise<ThreadMessageResult>;
+  threadLive?(threadId: string): Promise<ThreadLive>;
   getSource(threadId: string): Promise<AttentionSource>;
   sendMessage(threadId: string, text: string, options?: SendOptions): Promise<void>;
+  /** Evidence for an earlier guarded answer; never authorize a resend from a timeout. */
+  questionAnswerState?(
+    threadId: string, requestId: string, version: string, commandId: string,
+  ): Promise<'answered' | 'rejected_waiting' | 'unknown'>;
   answerQuestion(threadId: string, requestId: string, answers: Record<string, string>): Promise<void>;
   /** Glance status from thread states (allowed projects only): agents running, and done today. */
   status?(): Promise<Pick<AgentStatus, 'working' | 'doneToday'>>;

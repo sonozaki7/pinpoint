@@ -22,7 +22,6 @@ npm ci --omit=dev           # tsx and ws are runtime dependencies
 PINPOINT_MODE=cloud \
 PINPOINT_HOST=127.0.0.1 \
 PINPOINT_PORT=8787 \
-PINPOINT_TRUST_PROXY=1 \
 PINPOINT_SAMPLE_REPLY_MS=5000 \
 WHISPER_MODEL=/models/ggml-base.en.bin \
 WHISPER_THREADS=4 \
@@ -31,9 +30,43 @@ npm run start:cloud
 
 `npm run start:cloud` only runs `tsx src/index.ts`; AWS/Compose/Kubernetes
 style environments can pass the same variables directly. Put nginx (or the
-platform proxy) in front of `127.0.0.1:8787` for HTTPS. Set
-`PINPOINT_TRUST_PROXY=1` in that case so the rate limiter uses the first
-`X-Forwarded-For` hop; leave it `0` when clients connect directly.
+platform proxy) in front of the service for HTTPS. The Cloud Docker service
+still listens on its container's network interface; Compose publishes that
+port only on the host's loopback.
+
+**Visitor IPs.** Proxy trust is off unless `PINPOINT_NGINX_PROXY` is set.
+The checked-in Compose service sets `PINPOINT_NGINX_PROXY=docker` for the
+host-only nginx ingress; the normal deploy script needs no extra inputs.
+Do not use it with a publicly published or host-networked container.
+Use `loopback` only for a non-container nginx on the same host, and leave
+the setting unset if clients reach Node directly. The old
+`PINPOINT_TRUST_PROXY` and `PINPOINT_TRUSTED_PROXY_PEER` settings do not
+enable this trust.
+
+In `docker` mode Node accepts proxy headers from exact loopback addresses
+and the container's one IPv4 default gateway, read from the local Linux
+route table at startup. Missing or ambiguous gateway information leaves
+loopback trust only. On every other connection Node uses the socket address
+and ignores the headers.
+
+nginx must **overwrite** `X-Real-IP` with its actual incoming peer
+(`$remote_addr`). Node accepts a single valid address there; if absent,
+repeated, or invalid it uses its own socket peer. Only a Cloudflare edge in
+the [published IPv4 and IPv6 ranges](https://www.cloudflare.com/ips/) can
+supply a single valid `CF-Connecting-IP`. Otherwise Node uses
+`X-Real-IP` itself. `X-Forwarded-For` is never trusted. IPv4-mapped IPv6 is
+treated as IPv4; other IPv6 visitors share a bucket for the first 64 bits
+of their address. Visitor addresses are not logged.
+
+The [checked-in edge list](src/cloud/cloudflareRanges.ts) was copied on
+2026-11-29 from [IPv4](https://www.cloudflare.com/ips-v4) and
+[IPv6](https://www.cloudflare.com/ips-v6). There is no runtime network
+lookup. If Cloudflare adds ranges, traffic from them shares the edge IP's
+limits until the list is refreshed. Remove retired ranges promptly too:
+reassigned ranges must not keep proxy trust. Refresh both lists from
+Cloudflare, run the address and quota tests, and redeploy the app. If the
+proxy chain changes or cannot be trusted, turn this setting off and
+expect shared socket-based limits until fixed.
 
 The nginx site must pass WebSocket upgrades for `/api/desk/connect`
 (`proxy_http_version 1.1`, `Upgrade`/`Connection` headers). The deployed
@@ -49,7 +82,7 @@ fixture decks are read from `demo/sample/workspace.json` and `demo/fixtures/`.
 
 ## What a device sees
 
-Every request except `GET /api/health` and `OPTIONS` must carry
+Device routes (other than `GET`/`HEAD /api/health` and valid CORS preflights) must carry
 `X-Pinpoint-Device: <uuid>`. The glasses generate one random UUID on first run
 and keep it in SDK storage.
 
@@ -78,17 +111,27 @@ The phone stores a device token returned by `POST /api/pair` and sends it as
 `X-Pinpoint-Token` on every request. The cloud then relays the raw request to
 the paired desk instead of using the sample workspace:
 
-- Relay requests and responses are opaque base64 bodies. The cloud never
-  parses an inbox, deck, review, draft or voice clip, and never logs a body or
-  query string.
+- Relay requests and responses carry base64 bodies. The cloud never writes
+  those payloads to disk or logs them.
+- Every review write (including preview) requires `bound-review-send:v1` on
+  the current desk connection. Older desks can still read. Gmail edit and send
+  also require `safe-gmail-send:v1` when the cloud cannot establish a non-Gmail
+  source. Relaunch the upgraded desk; reconnects never inherit capabilities.
+- Live review sends require the glasses' own `Idempotency-Key`: 1–128 ASCII
+  letters, digits, dots, underscores, colons or hyphens. The relay does not
+  create or retry a write. The sample still accepts older clients without a
+  key and replays a keyed send's result during the sample session.
 - `GET /api/health` is answered by the cloud, not the desk, and returns
   `workspace: "desk"`, `pairing: true`, and
   `desk: { name, online }`.
-- A desk that is not connected gives HTTP 503:
-  `{ "error": "Your desk is offline. Start Pinpoint on your computer.",
-  "code": "desk_offline" }`.
-- An invalid or unknown token is ignored: the device simply keeps its sample
-  workspace. This is what a device sees after a cloud restart.
+- An offline desk returns HTTP 503. For a write that never went to the desk,
+  it says `Desk offline. Nothing sent.` If a write may have arrived before
+  the acknowledgement was lost, it returns `send_unconfirmed` (504 for a
+  timeout, 502 for a lost connection) and tells the person where to check.
+  Check the named app before making another write.
+- An invalid or unknown token cannot reach a desk. Older phones see an
+  isolated sample workspace after a cloud restart or token revocation, with a
+  separate failed-credential limit.
 - `DELETE /api/pair` revokes this device's token; no valid token means no-op.
 
 The relay sits above the per-device sample router in `src/cloud/workspace.ts`;
@@ -110,11 +153,26 @@ token.
 
 ## Limits
 
-- 300 requests/min per IP and 120 requests/min per device, with `Retry-After`.
-- JSON bodies up to 64 KB; voice bodies up to 960,000 bytes (30 s PCM).
-- Relay: 2 MB request and 2 MB response, 65 s timeout, `/api/` paths only.
+- Up to 300 requests/min per IP and 120 requests/min per device, with
+  separate buckets for authenticated desk and sample traffic. Failed token
+  attempts have a 30/min per-IP limit and do not consume paired quota.
+- Live polling: 45/min per device; authenticated Live has a separate
+  900/min per-IP allowance so shared office networks can poll at 2 seconds.
+  The ordinary 300/min per-IP and 120/min per-device limits still apply
+  to the other paired routes; Live also uses the 120/min device budget.
+  Thread messages: 12/min per device. The sample Live lane allows 1,200/min
+  per IP; the ordinary sample lane still allows 300/min per IP. Both use the
+  per-device budgets and a server-wide 60,000/min sample request cap.
+- Sample JSON bodies up to 64 KB; sample voice up to 960,000 bytes (30 s PCM).
+- Relay: 2 MB each way, 65 s timeout, exact method and path allowlist.
+  Preflights are cloud-only and must name an allowed method for that path.
+  Only the health endpoint supports `HEAD`.
 - Pairing: 5 attempts per device and per IP per 10 minutes; 5,000 live desks,
-  5,000 live codes and 20,000 tokens are the in-memory caps.
+  5,000 live codes and 20,000 tokens are the in-memory caps. New desk
+  registrations are limited to 20/min per visitor bucket. Reconnects are
+  exempt. Disconnected desks without a paired device or live code become
+  eligible for removal after 30 seconds; existing pairings are not evicted
+  to admit new ones.
 - Voice for unpaired devices: whisper-cli only, 2 concurrent transcriptions,
   queue wait up to 20 s (then 503 + `Retry-After`), 20 voice requests/min per
   device. Paired devices transcribe on their own desk via the relay.
@@ -135,7 +193,9 @@ All cloud state is intentionally **in memory**:
 
 Keep one process; there is no shared store. The sample device store keeps at
 most 5,000 workspaces (least recently used is dropped) and treats a device idle
-for 7 days as new.
+for 7 days as new. Each sample workspace keeps only the latest 12 finished
+tasks, up to 128 seen IDs and 32 notes per review, and bounded control
+receipts. Reset starts a new sample review session.
 
 ## Logs
 

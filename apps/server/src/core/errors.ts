@@ -1,4 +1,4 @@
-import { redactSecrets } from './redact.js';
+import { redactDisplayText, redactSecrets } from './redact.js';
 
 export class HttpError extends Error {
   readonly status: number;
@@ -12,7 +12,7 @@ export class HttpError extends Error {
     code = 'error',
     headers?: Record<string, string>,
   ) {
-    super(redactSecrets(message));
+    super(redactDisplayText(message));
     this.name = 'HttpError';
     this.status = status;
     this.code = code;
@@ -22,4 +22,11 @@ export class HttpError extends Error {
 
 export function errorMessage(error: unknown): string {
   return redactSecrets(error instanceof Error ? error.message : String(error));
+}
+
+/** Only adapters with affirmative proof may release a review's send reservation. */
+export class ReviewNotSentError extends Error {
+  constructor(readonly reason: unknown) {
+    super(errorMessage(reason));
+  }
 }

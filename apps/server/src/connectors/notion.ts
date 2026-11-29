@@ -19,6 +19,7 @@ import {
   type ReviewPageBlock,
   type ReviewPageDetail,
 } from './types.js';
+import { HttpError } from '../core/errors.js';
 import { retryDelayMs, safeErrorCode, sleep, type FetchLike } from './http.js';
 
 const NOTION_BASE = 'https://api.notion.com/v1';
@@ -27,6 +28,36 @@ const MAX_NOTE_CHARS = 4_000;
 const MAX_PAGE_CHARS = 2_000;
 const REVIEW_STATUS_DEFAULT = 'Status';
 const REVIEW_INITIAL_STATUS = 'Needs review';
+
+export const NOTION_UNCONFIRMED = 'Send unconfirmed. Check Notion.';
+
+export class NotionWriteRefusedError extends ConnectorError {
+  constructor(status?: number) {
+    super('notion', 'Notion refused the write. Nothing sent.', {status});
+    this.name = 'NotionWriteRefusedError';
+  }
+}
+
+const writeUnconfirmed = () => new HttpError(502, NOTION_UNCONFIRMED, 'send_unconfirmed');
+
+// A real Notion error envelope must match an explicitly documented refusal.
+// Missing/mismatched envelopes and all 5xx (including 529) are ambiguous.
+// https://developers.notion.com/reference/status-codes
+// https://developers.notion.com/reference/request-limits
+const refusalCodes: Readonly<Record<number, readonly string[]>> = {
+  400:['invalid_json','invalid_request_url','invalid_request','validation_error','missing_version','invalid_beta'],
+  401:['unauthorized'],
+  403:['restricted_resource'],
+  404:['object_not_found'],
+  429:['rate_limited'],
+};
+
+function acknowledgedRefusal(payload: unknown, status: number): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const {object, status: reported, code} = payload as Record<string, unknown>;
+  return object === 'error' && reported === status && typeof code === 'string' &&
+    refusalCodes[status]?.includes(code) === true;
+}
 
 interface RichTextItem {
   plain_text?: string;
@@ -122,6 +153,7 @@ export class NotionConnector implements NotesConnector, ReviewConnector {
     const limit = clampCount(max, 1, 20, 5);
     const payload = await this.request<NotionList<NotionPage>>('/search', {
       method: 'POST',
+      readOnly: true,
       body: {
         query: query ?? '',
         filter: { property: 'object', value: 'page' },
@@ -201,8 +233,9 @@ export class NotionConnector implements NotesConnector, ReviewConnector {
     }
 
     const children = paragraphBlocks(details);
-    const page = await this.request<NotionPage>('/pages', {
+    const page = await this.request<NotionPage & {id: string}>('/pages', {
       method: 'POST',
+      confirms: 'page',
       body: {
         parent: { type: 'data_source_id', data_source_id: schema.dataSourceId },
         properties,
@@ -210,7 +243,6 @@ export class NotionConnector implements NotesConnector, ReviewConnector {
       },
     });
 
-    if (!page?.id) throw new ConnectorError('notion', 'notion create page returned no id');
     return {
       id: page.id,
       url: page.url ?? `https://www.notion.so/${page.id.replace(/-/g, '')}`,
@@ -234,7 +266,7 @@ export class NotionConnector implements NotesConnector, ReviewConnector {
 
     const payload = await this.request<NotionList<NotionPage>>(
       `/data_sources/${encodeURIComponent(schema.dataSourceId)}/query`,
-      { method: 'POST', body: { filter, page_size: 25 } },
+      { method: 'POST', readOnly: true, body: { filter, page_size: 25 } },
     );
     return (payload?.results ?? [])
       .filter((page): page is NotionPage & { id: string } => {
@@ -265,29 +297,35 @@ export class NotionConnector implements NotesConnector, ReviewConnector {
   }
 
   async commentOnBlock(blockId: string, text: string): Promise<void> {
-    if (!blockId) throw new ConnectorError('notion', 'comment has no block anchor');
+    if (!blockId) throw new NotionWriteRefusedError();
     await this.request('/comments', {
       method: 'POST',
+      confirms: 'comment',
       body: { parent: { block_id: blockId }, rich_text: richTextItems(text) },
     });
   }
 
   async commentOnPage(pageId: string, text: string): Promise<void> {
-    if (!pageId) throw new ConnectorError('notion', 'comment has no page');
+    if (!pageId) throw new NotionWriteRefusedError();
     await this.request('/comments', {
       method: 'POST',
+      confirms: 'comment',
       body: { parent: { page_id: pageId }, rich_text: richTextItems(text) },
     });
   }
 
   async setReviewStatus(pageId: string, status: string): Promise<void> {
-    const schema = await this.resolveReviewSchema();
+    if (!pageId) throw new NotionWriteRefusedError();
+    let schema: ReviewSchema;
+    try { schema = await this.resolveReviewSchema(); }
+    catch { throw new NotionWriteRefusedError(); } // Schema lookup never changes the page.
     const value =
       schema.statusType === 'status'
         ? { status: { name: status } }
         : { select: { name: status } };
     await this.request(`/pages/${encodeURIComponent(pageId)}`, {
       method: 'PATCH',
+      confirms: 'page',
       body: { properties: { [schema.statusProperty]: value } },
     });
   }
@@ -483,12 +521,12 @@ export class NotionConnector implements NotesConnector, ReviewConnector {
 
   private async request<T>(
     path: string,
-    init: { method: string; body?: unknown },
+    init: { method: string; body?: unknown; readOnly?: true; confirms?: 'comment' | 'page' },
   ): Promise<T> {
+    const isRead = init.method === 'GET' || init.readOnly === true;
     const body = init.body === undefined ? undefined : JSON.stringify(init.body);
-    let lastResponse: Response | undefined;
 
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; ; attempt += 1) {
       let response: Response;
       try {
         response = await this.fetchImpl(`${this.baseUrl}${path}`, {
@@ -500,44 +538,48 @@ export class NotionConnector implements NotesConnector, ReviewConnector {
           },
           body,
           signal: AbortSignal.timeout(20_000),
+          ...(!isRead ? { redirect: 'error' as const } : {}),
         });
       } catch (error) {
+        if (!isRead) throw writeUnconfirmed();
         const name = error instanceof Error ? error.name : 'network error';
         throw new ConnectorError('notion', `notion could not be reached (${name})`, { cause: error });
       }
 
-      lastResponse = response;
-      const text = await response.text();
-
-      if (response.status === 429 || response.status === 529 || response.status >= 500) {
-        if (attempt === 0) {
-          await sleep(retryDelayMs(response, this.retryDelay));
-          continue;
-        }
+      if (isRead && attempt === 0 && (response.status === 429 || response.status >= 500)) {
+        // Discard the first response body before retrying the read.
+        await response.body?.cancel().catch(() => undefined);
+        await sleep(retryDelayMs(response, this.retryDelay));
+        continue;
       }
-
+      let text: string;
+      try { text = await response.text(); }
+      catch (error) {
+        if (!isRead) throw writeUnconfirmed();
+        throw new ConnectorError('notion','notion reply could not be read',{status:response.status,cause:error});
+      }
+      if (!isRead) {
+        // Even a clear refusal is never automatically replayed. A 200 must
+        // acknowledge the resource written, not just an empty/proxy reply.
+        let payload: unknown;
+        try { payload = JSON.parse(text); } catch { throw writeUnconfirmed(); }
+        if (acknowledgedRefusal(payload, response.status)) throw new NotionWriteRefusedError(response.status);
+        const ack = payload as {object?: unknown; id?: unknown} | null;
+        if (response.status !== 200 || !init.confirms || ack?.object !== init.confirms ||
+            typeof ack.id !== 'string' || !ack.id.trim()) throw writeUnconfirmed();
+        return payload as T;
+      }
       if (!response.ok) {
         const code = safeErrorCode(text);
-        throw new ConnectorError(
-          'notion',
-          `notion returned HTTP ${response.status}${code ? ` (${code})` : ''}`,
-          { status: response.status },
-        );
+        throw new ConnectorError('notion',
+          `notion returned HTTP ${response.status}${code ? ` (${code})` : ''}`, {status:response.status});
       }
-      if (text.trim() === '') return {} as T;
-      try {
-        return JSON.parse(text) as T;
-      } catch (error) {
-        throw new ConnectorError('notion', 'notion returned a non-JSON reply', {
-          status: lastResponse.status,
-          cause: error,
-        });
+      if (!text.trim()) return {} as T;
+      try { return JSON.parse(text) as T; }
+      catch (error) {
+        throw new ConnectorError('notion', 'notion returned a non-JSON reply', {status:response.status,cause:error});
       }
     }
-
-    throw new ConnectorError('notion', 'notion is rate limited', {
-      status: lastResponse?.status,
-    });
   }
 }
 

@@ -11,6 +11,7 @@ import type {
   ThreadAttention,
 } from '../../../shared/contract.js';
 import type { AppId } from '../../../shared/contract.js';
+import { HttpError } from '../src/core/errors.js';
 import { DeckStore } from '../src/core/decks.js';
 import { readEnv } from '../src/core/env.js';
 import { FakeTelegramNotifier, FakeT3Client } from '../src/core/fakes.js';
@@ -21,7 +22,7 @@ import { createNaiveSplitter } from '../src/core/splitter/index.js';
 import type { AttentionSource, AttentionThread, TelegramNotifier } from '../src/core/types.js';
 import { notionReceipt } from '../src/sources/receipts.js';
 import type { ReviewSource } from '../src/sources/types.js';
-import { handleCallbackQuery, type CallbackDeps } from '../src/telegram/callbacks.js';
+import { handleCallbackQuery, reviewButtonRef, type CallbackDeps } from '../src/telegram/callbacks.js';
 import { createTelegramNotifier } from '../src/telegram/index.js';
 import { JsonStateStore, type TopicRecord } from '../src/telegram/store.js';
 import { TelegramTransport } from '../src/telegram/transport.js';
@@ -148,6 +149,7 @@ function gmailFixture() {
   const deck: Deck = {
     threadId: thread.threadId,
     sourceMessageId: source.sourceMessageId,
+    sourceVersion: 'fixture-display-version',
     title: thread.title,
     attention: 'report',
     headline: 'Draft to Priya: 6 lines',
@@ -275,11 +277,11 @@ describe('source cards', () => {
     });
   });
 
-  it('writes the Gmail card with the recipient, flagged lines and Read/Send buttons', async () => {
+  it('keeps Gmail cards read-only even with an allowlist and legacy send hook', async () => {
     const dataDir = await tempDataDir();
     const { thread, source, deck } = gmailFixture();
     const notifier = createTelegramNotifier(
-      {},
+      { PINPOINT_TELEGRAM_USER_IDS: '10' },
       {
         dataDir,
         onAgreeAll: async () => undefined,
@@ -297,14 +299,13 @@ describe('source cards', () => {
     expect(text.split('\n')[0]).toBe('🟡 Needs you: draft to Priya, 6 lines');
     expect(text.split('\n')[1]).toBe('Re: Acme contract - net-45 terms');
     expect(text).toContain("2. ⚠️ We're happy to agree to net-60 payment terms");
-    expect(text).toContain('Send it from your G2, or:');
-    expect(card?.params.reply_markup.inline_keyboard).toEqual([
+    expect(text).toContain('Open this draft in Gmail.');
+    expect(log.filter((entry) => entry.method === 'editMessageReplyMarkup').at(-1)?.params.reply_markup.inline_keyboard).toEqual([
       [
         {
           text: '📄 Read draft',
           url: 'https://mail.google.com/mail/u/0/#drafts/pinpoint-draft-priya',
         },
-        { text: '✉️ Send as written', callback_data: 'mail:gmail:draft-1' },
       ],
     ]);
     expect(card?.params.disable_notification).toBeUndefined();
@@ -313,6 +314,19 @@ describe('source cards', () => {
     );
     expect(String(fullText?.params.text).startsWith('✉️ Draft, full text')).toBe(true);
   });
+
+  it('omits the Gmail Send button when no Telegram user was configured', async () => {
+    const dataDir = await tempDataDir();
+    const { thread, source, deck } = gmailFixture();
+    const bot = createTelegramNotifier({ PINPOINT_TELEGRAM_USER_IDS: '' }, {
+      dataDir, onAgreeAll: async () => undefined, onSend: async () => undefined,
+      sleep: async () => undefined,
+    });
+    await bot.onAttention(thread, source, deck);
+    const output = await readLog(dataDir);
+    expect(JSON.stringify(output)).not.toContain('"callback_data":"mail:');
+  });
+
 });
 
 /* -------------------------------------------------------------------------- */
@@ -460,70 +474,93 @@ describe('Telegram callbacks', () => {
     expect(calls[0]?.params).toMatchObject({ text: 'Approved' });
   });
 
-  it('asks on the phone before a Gmail draft is sent, and Cancel sends nothing', async () => {
-    const dataDir = await tempDataDir();
-    const store = await seedTopic(dataDir, {});
+  it('does not run an approval twice when Telegram delivers the same callback twice', async () => {
+    const dir = await tempDataDir();
+    const store = await seedTopic(dir, { app:'notion',sourceVersion:'shown-version' });
     const calls: LogEntry[] = [];
-    let sends = 0;
+    let approvals = 0;
     const deps: CallbackDeps = {
-      chatId: '-1005550001111',
-      transport: makeTransport(dataDir, calls),
-      store,
-      onAgreeAll: async () => undefined,
-      onSend: async () => {
-        sends += 1;
+      chatId:'-1005550001111',transport:makeTransport(dir,calls),store,protectedReviewCallbacks:true,
+      onAgreeAll:async()=>undefined,onApprove:async(id,key,version)=>{
+        expect([id,key,version]).toEqual(['notion:fixture','tg:duplicate-approve','shown-version']);
+        approvals++;
       },
-      setTopicStatus: async () => undefined,
-      nowIso: () => '2026-11-27T10:00:00.000Z',
+      setTopicStatus:async()=>undefined, nowIso:()=>'2026-11-27T10:00:00.000Z',
     };
-
-    await handleCallbackQuery(deps, { id: 'cb-mail', data: 'mail:gmail:draft-1' });
-    const confirm = calls.find((call) => call.method === 'sendMessage');
-    expect(confirm?.params.text).toBe('Send to Priya as written?');
-    expect(confirm?.params.disable_notification).toBe(true);
-    expect(confirm?.params.reply_markup.inline_keyboard).toEqual([
-      [
-        { text: 'Send', callback_data: 'mailsend:gmail:draft-1' },
-        { text: 'Cancel', callback_data: 'mailcancel:gmail:draft-1' },
-      ],
-    ]);
-    expect((await store.get()).topics['gmail:draft-1']?.confirmMessageId).toBe(901);
-
-    await handleCallbackQuery(deps, { id: 'cb-cancel', data: 'mailcancel:gmail:draft-1' });
-    expect(sends).toBe(0);
-    const cancelled = calls.filter((call) => call.method === 'editMessageText').at(-1);
-    expect(cancelled?.params.text).toBe('Cancelled — nothing sent.');
-    const cancelledMarkup = calls.filter((call) => call.method === 'editMessageReplyMarkup').at(-1);
-    expect(cancelledMarkup?.params.reply_markup).toEqual({ inline_keyboard: [] });
-    expect((await store.get()).topics['gmail:draft-1']?.confirmMessageId).toBeUndefined();
+    await store.update((state)=>{
+      const existing = state.topics['gmail:draft-1']!;
+      state.topics['notion:fixture'] = {...existing,threadId:'notion:fixture'};
+      delete state.topics['gmail:draft-1'];
+    });
+    const query = {id:'duplicate-approve',data:'rv1:approve:'+reviewButtonRef('notion:fixture','shown-version','approve'),
+      message:{chatId:deps.chatId,id:56}};
+    await Promise.all([handleCallbackQuery(deps,query),handleCallbackQuery(deps,query)]);
+    await handleCallbackQuery({...deps,store:new JsonStateStore(join(dir,'telegram.json'))},{...query,id:'second-tap'});
+    expect(approvals).toBe(1);
+    expect((await store.get()).topics['notion:fixture']!.reviewAction).toMatchObject({requestKey:'tg:duplicate-approve',text:'Approved'});
+    expect(calls.some(call=>call.params.text==='Approved')).toBe(true);
   });
 
-  it('sends the draft only after Send is tapped on the confirmation', async () => {
-    const dataDir = await tempDataDir();
-    const store = await seedTopic(dataDir, { confirmMessageId: 900 });
-    const calls: LogEntry[] = [];
-    let sends = 0;
-    const deps: CallbackDeps = {
-      chatId: '-1005550001111',
-      transport: makeTransport(dataDir, calls),
-      store,
-      onAgreeAll: async () => undefined,
-      onSend: async () => {
-        sends += 1;
-      },
-      setTopicStatus: async () => undefined,
-      nowIso: () => '2026-11-27T10:00:00.000Z',
-    };
-
-    await handleCallbackQuery(deps, { id: 'cb-send', data: 'mailsend:gmail:draft-1' });
-    expect(sends).toBe(1);
-    expect(calls[0]?.params).toMatchObject({ callback_query_id: 'cb-send', text: 'Sent' });
-    const edited = calls.find((call) => call.method === 'editMessageText');
-    expect(edited?.params).toMatchObject({
-      message_id: 900,
-      text: '✅ Sent to Priya as written.',
+  it.each([
+    ['send_unconfirmed','Send unconfirmed. Check Notion.',502],
+    ['client_update_required','Update Pinpoint on your glasses',409],
+  ] as const)('shows %s verbatim and blocks another send, including after restart', async (code,text,status)=>{
+    const dir=await tempDataDir();
+    const store=await seedTopic(dir,{app:'notion',sourceVersion:'shown'});
+    const id='notion:fixture';
+    await store.update((state)=>{
+      state.topics[id]={...state.topics['gmail:draft-1']!,threadId:id};
+      delete state.topics['gmail:draft-1'];
     });
-    expect((await store.get()).topics['gmail:draft-1']?.confirmMessageId).toBeUndefined();
+    const calls: LogEntry[]=[];
+    let writes=0;
+    const deps:CallbackDeps={
+      chatId:'-1005550001111',transport:makeTransport(dir,calls),store,protectedReviewCallbacks:true,
+      onAgreeAll:async()=>undefined,onApprove:async()=>{writes++;throw new HttpError(status,text,code);},
+      setTopicStatus:async()=>undefined,nowIso:()=>'2026-11-27T10:00:00.000Z',
+    };
+    const pressed={id:'tap',message:{chatId:deps.chatId,id:56},data:'rv1:approve:'+reviewButtonRef(id,'shown','approve')};
+    await handleCallbackQuery(deps,{...pressed,data:'approve:'+id}); // legacy carries no version
+    await handleCallbackQuery(deps,{...pressed,data:'rv1:approve:'+reviewButtonRef(id,'old','approve')});
+    expect(writes).toBe(0);
+    await handleCallbackQuery(deps,pressed);
+    await handleCallbackQuery({...deps,store:new JsonStateStore(join(dir,'telegram.json'))},{...pressed,id:'later'});
+    expect(writes).toBe(1);
+    expect(calls.filter(call=>call.method==='answerCallbackQuery').slice(-2).map(call=>call.params.text)).toEqual([text,text]);
+    expect(calls.some(call=>call.method==='editMessageReplyMarkup' &&
+      call.params.reply_markup.inline_keyboard.length===0)).toBe(true);
+    expect((await store.get()).topics[id]!.reviewAction).toMatchObject({text,code});
+  });
+
+  it.each([true,false])('retires old Gmail buttons without dispatch, with allowlist %s', async (allowlist)=>{
+    const dir=await tempDataDir();
+    const store=await seedTopic(dir,{mailConfirmation:{ref:'legacy',version:'shown',sourceVersion:'shown-public',
+      userId:'10',createdAt:0,status:'sending',messageId:56},mailSendClosed:true});
+    const calls: LogEntry[]=[];
+    const deps: CallbackDeps={chatId:'-1005550001111',transport:makeTransport(dir,calls),store,
+      allowedUserIds:allowlist ? new Set(['10']) : undefined,
+      onAgreeAll:async()=>{throw new Error('No write is allowed');},setTopicStatus:async()=>undefined,
+      nowIso:()=>new Date().toISOString()};
+    for (const data of ['mail:legacy','mailsend:legacy','mailcancel:legacy','mailsend:legacy']) {
+      await handleCallbackQuery(deps,{id:'tap',data,userId:'10',message:{chatId:deps.chatId,id:56}});
+    }
+    expect(calls.map(({method,params})=>[method,params.text])).toEqual(
+      Array.from({length:4},()=>['answerCallbackQuery','Open this draft in Gmail.']));
+    expect((await store.get()).topics['gmail:draft-1']?.mailConfirmation?.status).toBe('sending');
+  });
+
+  it('still applies the allowlist to other action buttons', async () => {
+    const dir=await tempDataDir();
+    const calls: LogEntry[]=[];
+    let used=0;
+    const deps: CallbackDeps={chatId:'fixture-group',store:new JsonStateStore(join(dir,'telegram.json')),
+      transport:makeTransport(dir,calls),allowedUserIds:new Set(['10']),onAgreeAll:async()=>{used++;},onAnswer:async()=>{used++;},onApprove:async()=>{used++;},
+      setTopicStatus:async()=>undefined,nowIso:()=>new Date().toISOString()};
+    for (const data of ['agree:fixture','ans:fixture:0','approve:fixture','rv1:approve:fixture']) {
+      await handleCallbackQuery(deps,{id:'tap',userId:'11',data,message:{chatId:deps.chatId,id:56}});
+    }
+    expect(used).toBe(0);
+    expect(calls.map(call=>call.params.text)).toEqual(Array(4).fill('This button is not available to you.'));
   });
 });
 

@@ -500,7 +500,8 @@ test("New task: a failed start shows why, and a tap tries again", async () => {
   await device.speak("task");
   device.state = press(device.state, device.now).state;
   device.state = applyTask(device.state, { ok: false, error: "No project is allowed for tasks." }, device.now);
-  assert.equal(device.page().pane, "No project is allowed for tasks.");
+  assert.match(device.page().pane ?? "", /^No project is allowed for tasks\./);
+  assert.match(device.page().pane ?? "", /Find a dentist open on Saturday/);
   assert.equal(device.page().footer, "Tap: try again · Double-tap: cancel");
   const retry = press(device.state, device.now);
   assert.equal(retry.state.task?.phase, "confirm");
@@ -840,14 +841,4 @@ test("mock inbox summaries read exactly like the server's, from the real fixture
   assert.equal(inboxSummary({ attention: "question" }, [{ kind: "question" }]), "question");
   assert.equal(inboxSummary({ attention: "plan" }, undefined), "plan");
   assert.equal(inboxSummary({ app: "gmail", attention: "report" }, [{ kind: "draft", flag: "x" }, { kind: "draft" }]), "2 lines · 1 needs you");
-});
-
-test("the Send row never takes a mail prefix for a name", async () => {
-  const { recipientFor } = await import("../src/display");
-  assert.equal(recipientFor("Re: lease renewal"), null);
-  assert.equal(recipientFor("RE: Fwd: lease renewal"), null);
-  assert.equal(recipientFor("Draft reply to Priya: contract terms"), "Priya");
-  assert.equal(recipientFor("Re: Draft reply to Priya: contract terms"), "Priya");
-  assert.equal(recipientFor("Priya: terms"), "Priya");
-  assert.equal(recipientFor("Fwd: Mr Okada: rent"), "Mr Okada");
 });

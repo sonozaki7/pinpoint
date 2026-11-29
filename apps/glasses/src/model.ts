@@ -1,10 +1,16 @@
-import { moveReading, pauseReading, toggleReading, type ReadingView } from "./reading-flow";
+import type { PendingStatus } from "./pending-review";
+import { gmailRecipientLines, sameReviewNotes } from "./review-confirmation";
+import { SEND_TEXT } from "./send-errors";
+import { sameSource, versionOf } from "./versions";
+import { beginPicking, closeSource, finishPicking, moveReading, moveOutline, moveSentence, openSection, pauseReading, showDecisions, showOutline, showSource, startReading, type ReadingView } from "./reading-flow";
+import { closeMessage as closeVoiceMessage, backFromThreadFlow, decisionPress, livePress, messagePress, moveThreadFlow, undoMessage, type LiveView, type MessageView } from "./thread-flow";
+import { readerPage } from "./reader";
 import type {
   AgentStatus, AppId, AskResult, Deck, EditResult, Health, InboxItem, Note, Point, PreviewResult,
   ReviewDraft, SendResult, TaskResult,
 } from "../../../shared/contract";
 export type ScreenName =
-  | "inbox" | "reader" | "review" | "options" | "preview" | "countdown" | "receipt" | "task";
+  | "inbox" | "outline" | "reader" | "older-notes" | "sentence" | "source" | "decision" | "live" | "message" | "review" | "options" | "preview" | "countdown" | "receipt" | "task";
 
 /** The cloud sample workspace's story: everyday errands, coding agents, or both. */
 export type SamplePersona = "everyday" | "developer" | "mixed";
@@ -20,6 +26,7 @@ export type TaskPhase = "recording" | "transcribing" | "confirm" | "starting" | 
 
 export interface TaskNotice {
   phase: TaskPhase;
+  blocked?: boolean;
   /** What the user said, shown after "Start:". */
   text: string;
   agent?: string;
@@ -34,6 +41,10 @@ export interface Flash {
 }
 
 export interface SavedDraft {
+  sourceMessageId?: string;
+  sourceVersion?: string;
+  sendUnconfirmed?: boolean;
+  pending?: boolean;
   notes: Note[];
   seen: string[];
 }
@@ -47,6 +58,7 @@ export interface PendingSend {
 
 /** A draft sentence edit that still has to reach POST /api/edit/:threadId. */
 export interface PendingEdit {
+  anchor?: { quote?: string; sourceMessageId: string; sourceVersion?: string };
   threadId: string;
   pointId: string;
   text: string;
@@ -71,8 +83,23 @@ export interface AskNotice {
 }
 
 export interface State {
+  pendingReview?: PendingStatus;
+  uncertainReview?: ReviewDraft;
   screen: ScreenName;
   reading: ReadingView | null;
+  readingWpm: number;
+  /** The current thread could not confirm whether it has an unsent server draft. */
+  draftCheckFailed: boolean;
+  staleReview?: string;
+  uncertainApproval?: boolean;
+  outboundNotice?: string;
+  outboundWords?: string;
+  legacyReview?: boolean;
+  decisionFocus: number;
+  decisionSend: boolean;
+  live: LiveView | null;
+  message: MessageView | null;
+  transcribing: boolean;
   demo: boolean;
   loading: boolean;
   offline: boolean;
@@ -111,6 +138,8 @@ export interface State {
   notes: Note[];
   seen: string[];
   drafts: Record<string, SavedDraft>;
+  olderDrafts: Record<string, SavedDraft[]>;
+  historyPage: number;
   /** Threads handled on this device; the demo server keeps returning them, so hide them here. */
   resolved: string[];
   recordingStartedAt: number | null;
@@ -145,6 +174,7 @@ export interface PressResult {
 
 export type Effect =
   | { type: "exit" }
+  | { type: "read-reply"; deck: Deck }
   | { type: "mark-seen" }
   | { type: "task-start" }
   | { type: "open"; index: number }
@@ -176,6 +206,14 @@ export function initialState(options: { demo: boolean; loading: boolean; cloud?:
   return {
     screen: "inbox",
     reading: null,
+    readingWpm: 150,
+    draftCheckFailed: false,
+    staleReview: undefined,
+    decisionFocus: 0,
+    decisionSend: false,
+    live: null,
+    message: null,
+    transcribing: false,
     reviewApp: null,
     countdownStartedAt: null,
     pendingSend: null,
@@ -209,6 +247,8 @@ export function initialState(options: { demo: boolean; loading: boolean; cloud?:
     notes: [],
     seen: [],
     drafts: {},
+    olderDrafts: {},
+    historyPage: 0,
     resolved: [],
     recordingStartedAt: null,
     asking: false,
@@ -237,12 +277,29 @@ export function noteFor(state: State, pointId: string): Note | undefined {
   return state.notes.find((note) => note.pointId === pointId);
 }
 
+export function reviewSendUnconfirmed(state: State): boolean {
+  if (!state.deck) return false;
+  const saved = state.drafts[state.deck.threadId];
+  if (saved?.sendUnconfirmed && sameSource(state.deck, saved)) return true; // legacy lock
+  const lock = state.uncertainReview;
+  return !!lock && lock.threadId === state.deck.threadId && sameSource(state.deck, lock) &&
+    sameReviewNotes(draftFor(state, 0)!.notes, lock.notes);
+}
+
+export function canAgreeFromInbox(item: InboxItem, legacyReview?: boolean): boolean {
+  // Gmail must first show the exact draft version, never send from an inbox row.
+  return item.app !== "gmail" && item.kind !== "catch-up" && item.kind !== "working" &&
+    item.attention !== "question" && (legacyReview !== false || item.app === "notion");
+}
+
 /** A send needs a loaded preview; the hold menu must not bypass it. */
 export function canSend(state: State): boolean {
   return (
     state.screen === "preview" &&
     state.preview !== null &&
     !state.previewLoading &&
+    !reviewSendUnconfirmed(state) && !state.staleReview &&
+    (state.reviewApp !== "gmail" || gmailRecipientLines(state.deck?.recipient).length > 0) &&
     !state.sending &&
     !state.sent
   );
@@ -342,14 +399,35 @@ export function shouldAcceptSwipe(
   return now - lastSwipeAt >= windowMs;
 }
 
-function remember(state: State): State {
+/** Do not put older notes into the active draft, even if its point IDs still exist. */
+export function collectDrafts(state: State, deck: Deck, remote?: SavedDraft, preferRemote = false): State {
+  const key = deck.threadId;
+  const local = state.drafts[key];
+  const current = [preferRemote || remote?.sendUnconfirmed ? remote : undefined, local, remote]
+    .find(draft => draft && sameSource(deck, draft));
+  const previous = state.olderDrafts[key] ?? [];
+  let history = previous;
+  for (const draft of [local, remote]) {
+    if (!draft?.notes.length || sameSource(deck, draft)) continue;
+    if (history.some(item => item.sourceMessageId === draft.sourceMessageId && item.sourceVersion === draft.sourceVersion &&
+      JSON.stringify(item.notes) === JSON.stringify(draft.notes))) continue;
+    history = [...history, draft];
+  }
+  const drafts = { ...state.drafts };
+  if (current) drafts[key] = current;
+  else delete drafts[key];
+  return { ...state, drafts, olderDrafts: history === previous ? state.olderDrafts : { ...state.olderDrafts, [key]: history } };
+}
+
+export function remember(state: State): State {
   const deck = state.deck;
   if (!deck) return state;
   return {
     ...state,
     drafts: {
       ...state.drafts,
-      [deck.threadId]: { notes: state.notes, seen: state.seen },
+      [deck.threadId]: { notes: state.notes, seen: state.seen, sourceMessageId: deck.sourceMessageId, sourceVersion: versionOf(deck),
+        sendUnconfirmed: state.drafts[deck.threadId]?.sendUnconfirmed || undefined },
     },
   };
 }
@@ -366,12 +444,12 @@ export function adoptInbox(
 ): State {
   const visible = items.filter((item) => !state.resolved.includes(item.threadId));
   const capped = visible.slice(0, 20);
-  const existing = capped.some((item) => item.threadId === state.inbox[state.inboxFocus]?.threadId);
+  const existing = capped.findIndex((item) => item.threadId === state.inbox[state.inboxFocus]?.threadId);
   return {
     ...state,
     inbox: [...capped],
     status: options.status ?? null,
-    inboxFocus: existing ? state.inboxFocus : 0,
+    inboxFocus: Math.max(0, existing),
     demo: options.demo,
     offline: options.offline,
     offlineMessage: options.offline ? state.offlineMessage : null,
@@ -414,7 +492,10 @@ export function setInboxFocus(state: State, index: number): State {
 
 
 export function moveFocus(state: State, delta: number): State {
-  if (state.screen === "reader") return moveReading(state, delta);
+  if (state.screen === "outline") return moveOutline(state, delta);
+  if (state.screen === "reader" || state.screen === "source") return moveReading(state, delta);
+  if (state.screen === "sentence") return moveSentence(state, delta);
+  if (state.screen === "decision" || state.screen === "message" || state.screen === "older-notes") return moveThreadFlow(state, delta);
   if (state.screen === "inbox") {
     return setInboxFocus(state, state.inboxFocus + delta);
   }
@@ -436,12 +517,12 @@ export function moveFocus(state: State, delta: number): State {
       });
       const first = deck.points.findIndex((point) => !needsYou(point));
       if (first >= 0) order.push(first);
-      order.push(deck.points.length);
+      if (!reviewSendUnconfirmed(state)) order.push(deck.points.length);
       let position = order.indexOf(state.focus);
       if (position < 0) position = first >= 0 ? order.indexOf(first) : order.length - 1;
       focus = order[clamp(position + delta, 0, order.length - 1)] ?? state.focus;
     } else {
-      const max = deck.points.length;
+      const max = Math.max(0, deck.points.length - (reviewSendUnconfirmed(state) ? 1 : 0));
       focus = clamp(state.focus + delta, 0, max);
     }
     if (focus === state.focus) return state;
@@ -459,7 +540,13 @@ export function startReview(state: State, item: InboxItem): State {
   return {
     ...state,
     screen: "review",
+    draftCheckFailed: false,
+    staleReview: undefined,
     reading: null,
+    decisionSend: false,
+    live: null,
+    message: null,
+    transcribing: false,
     deck: null,
     loadingThreadId: item.threadId,
     reviewThreadId: item.threadId,
@@ -493,8 +580,9 @@ export function startReview(state: State, item: InboxItem): State {
   };
 }
 
-export function openDeck(state: State, deck: Deck): State {
+export function openDeck(state: State, deck: Deck, markFocus = true): State {
   if (state.loadingThreadId !== deck.threadId && state.deck?.threadId !== deck.threadId) return state;
+  state = collectDrafts(state, deck);
   const saved = state.drafts[deck.threadId];
   const notes = saved?.notes ?? [];
   const seen = saved?.seen ?? [];
@@ -513,6 +601,10 @@ export function openDeck(state: State, deck: Deck): State {
   const next: State = {
     ...state,
     reading: null,
+    decisionSend: false,
+    live: null,
+    message: null,
+    transcribing: false,
     // A question opens straight on its answer options; any other point opens
     // in the list. This is the "start where it matters" rule.
     screen: reviewKind === "review" && point?.kind === "question" ? "options" : "review",
@@ -528,7 +620,7 @@ export function openDeck(state: State, deck: Deck): State {
     deckError: null,
     focus,
     routineOpen: false,
-    notes: notes.filter((note) => deck.points.some((entry) => entry.id === note.pointId)),
+    notes: notes.filter((note) => deck.points.some((entry) => entry.id === note.pointId) || validSentenceNote(deck, note)),
     seen: seen.filter((id) => deck.points.some((entry) => entry.id === id)),
     recordingStartedAt: null,
     asking: false,
@@ -548,14 +640,18 @@ export function openDeck(state: State, deck: Deck): State {
     sentAt: null,
     flash: null,
   };
-  return withSeen(next, point);
+  return !markFocus ? next : withSeen(next, point);
 }
 
 export function mergeDeck(state: State, deck: Deck): State {
-  if (state.deck?.threadId !== deck.threadId) return state;
+  const previous = state.deck;
+  if (previous?.threadId !== deck.threadId) return state;
   if (state.screen === "reader") state = { ...pauseReading(state), screen: "review", reading: null };
+  if (!sameSource(deck, { sourceMessageId: previous.sourceMessageId, sourceVersion: versionOf(previous) })) {
+    return openDeck(state, deck, false);
+  }
   const pointIds = new Set(deck.points.map((point) => point.id));
-  const notes = state.notes.filter((note) => pointIds.has(note.pointId));
+  const notes = state.notes.filter((note) => pointIds.has(note.pointId) || validSentenceNote(deck, note));
   const seen = state.seen.filter((id) => pointIds.has(id));
   return remember({
     ...state,
@@ -589,6 +685,10 @@ export function backToInbox(state: State): State {
     ...state,
     screen: "inbox",
     reading: null,
+    decisionSend: false,
+    live: null,
+    message: null,
+    transcribing: false,
     deck: null,
     loadingThreadId: null,
     reviewThreadId: null,
@@ -743,7 +843,7 @@ export function recordingOnSurface(state: State): { state: State; discard: boole
   if (state.recordingStartedAt === null) return { state, discard: false };
   const dropped: State = { ...state, recordingStartedAt: null, asking: false };
   return {
-    state: state.task?.phase === "recording" ? cancelTask(dropped) : dropped,
+    state: state.task?.phase === "recording" ? cancelTask(dropped) : state.message?.stage === "voice" ? closeVoiceMessage(dropped) : dropped,
     discard: true,
   };
 }
@@ -751,7 +851,7 @@ export function recordingOnSurface(state: State): { state: State; discard: boole
 /** The microphone could not open: nothing was recorded, so nothing stays half-started. */
 export function recordingFailed(state: State, message: string, now: number): State {
   const ended: State = { ...state, recordingStartedAt: null, asking: false };
-  const cleared = state.task?.phase === "recording" ? cancelTask(ended) : ended;
+  const cleared = state.task?.phase === "recording" ? cancelTask(ended) : state.message?.stage === "voice" ? closeVoiceMessage(ended) : ended;
   return setFlash(cleared, message, now);
 }
 
@@ -761,7 +861,7 @@ export function recordingFailed(state: State, message: string, now: number): Sta
  * The glasses report on/off the head (DeviceStatus.isWearing).
  *   Taken off mid-recording: the recording is dropped and the microphone closed, nothing is sent.
  *   Put on again: land on the inbox with the status line and "Since you looked" and reload it, with
- *   no gesture. A send already counting down is never interrupted; drafts stay saved.
+ *   no gesture. The app controller cancels pre-dispatch sends; draft words stay saved.
  */
 export function wearChanged(state: State, worn: boolean): PressResult {
   if (state.worn === worn) return { state };
@@ -772,7 +872,7 @@ export function wearChanged(state: State, worn: boolean): PressResult {
     const { state: dropped } = recordingOnSurface(next);
     return { state: { ...dropped, flash: null }, effect: { type: "record-discard" } };
   }
-  const busy = next.sending || next.screen === "countdown" || next.screen === "receipt";
+  const busy = next.transcribing || next.task?.phase === "transcribing" || next.sending || next.screen === "countdown" || next.screen === "receipt" || next.screen === "live" || next.screen === "outline" || next.screen === "reader" || next.screen === "sentence" || next.screen === "source" || next.screen === "decision" || next.screen === "message";
   if (busy) return { state: next, effect: { type: "wear-refresh" } };
   // The very first report only says where the glasses already are: nothing to catch up on.
   if (!known && next.screen !== "inbox") return { state: next };
@@ -834,9 +934,9 @@ export function applyTask(state: State, result: TaskResult, now: number): State 
   };
 }
 
-export function taskFailed(state: State, message: string): State {
+export function taskFailed(state: State, message: string, blocked = false): State {
   if (state.task?.phase !== "starting") return state;
-  return { ...state, task: { ...state.task, phase: "error", error: message } };
+  return { ...state, task: { ...state.task, phase: "error", error: message, blocked } };
 }
 
 /** Back to the inbox with nothing started. */
@@ -898,8 +998,45 @@ function advanceAfterNote(state: State, autoSend: boolean, now: number): State {
     { ...state, focus, asking: false, flash: null },
     deck.points[focus],
   );
-  if (autoSend && focus >= deck.points.length) return startCountdown(advanced, now);
+  if (autoSend && focus >= deck.points.length) {
+    if (state.legacyReview === false && state.reviewApp === "t3") return showDecisions(startReading(advanced));
+    return startCountdown(advanced, now);
+  }
   return advanced;
+}
+
+/** Accept a saved synthetic anchor only if it still points at the exact same source. */
+export function validSentenceNote(deck: Deck, note: Note): boolean {
+  const range = /^s:(\d+)-(\d+)$/.exec(note.pointId);
+  if (!range || !note.quote || deck.sourceText === undefined) return false;
+  const start = Number(range[1]), end = Number(range[2]);
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end > start &&
+    end <= deck.sourceText.length && deck.sourceText.slice(start, end) === note.quote;
+}
+
+export function applySentenceVoice(state: State, text: string, now: number): State {
+  const selected = state.reading?.selected;
+  const deck = state.deck;
+  if (state.screen !== "sentence" || !state.transcribing || !selected || !deck) return state;
+  const next = { ...state, transcribing: false };
+
+  if (!text.trim()) return setFlash(next, "Didn't catch that. Try again.", now);
+  const note: Note = { pointId: selected.pointId, verdict: "object", text,
+    ...(selected.exactPoint ? {} : { quote: selected.quote }) };
+  if (state.draftCheckFailed || !state.reading || !sameSource(deck, state.reading)) {
+    const reading = state.reading;
+    const saved: SavedDraft = { sourceMessageId: reading?.sourceMessageId, sourceVersion: reading?.sourceVersion,
+      notes: [{ ...note, quote: selected.quote }], seen: [] };
+    return setFlash({ ...next, olderDrafts: { ...state.olderDrafts, [deck.threadId]: [...state.olderDrafts[deck.threadId] ?? [], saved] } },
+      "Note kept. Reopen the item.", now);
+  }
+  if (!selected.exactPoint && !validSentenceNote(deck, note)) return setFlash(next, "Source changed. Read it again.", now);
+  const point = deck.points.find(p => p.id === note.pointId);
+  return remember({ ...next, flash: null, editResult: null, notes: [...state.notes.filter(item => item.pointId !== note.pointId), note],
+    pendingEdit: state.reviewApp === "gmail" && (versionOf(deck) || state.legacyReview !== false) && (point?.kind === "draft" || !selected.exactPoint)
+      ? { threadId: deck.threadId, pointId: note.pointId, text,
+          anchor: { quote: note.quote, sourceMessageId: deck.sourceMessageId, sourceVersion: versionOf(deck) } }
+      : null });
 }
 
 export function applyVoice(state: State, text: string, now: number, verdict?: "object" | "note"): State {
@@ -913,8 +1050,9 @@ export function applyVoice(state: State, text: string, now: number, verdict?: "o
       : isObjection(text) ? "object" : "note";
   const note: Note = { pointId: point.id, verdict: decided, text };
   const notes = [...state.notes.filter((item) => item.pointId !== point.id), note];
-  const pendingEdit: PendingEdit | null = point.kind === "draft" && text.trim().length > 0
-    ? { threadId: deck.threadId, pointId: point.id, text }
+  const pendingEdit: PendingEdit | null = state.reviewApp === "gmail" && point.kind === "draft" && text.trim().length > 0
+    ? { threadId: deck.threadId, pointId: point.id, text,
+        ...(state.reviewApp === "gmail" && deck.sourceVersion ? { anchor: { sourceMessageId: deck.sourceMessageId, sourceVersion: deck.sourceVersion } } : {}) }
     : null;
   const next = remember({
     ...state,
@@ -947,7 +1085,13 @@ export function chooseOption(state: State, index: number, now: number): State {
 
 /** Start the 5 s "Sending… tap to undo" countdown for the open deck. */
 export function startCountdown(state: State, now: number): State {
-  if (!state.deck || state.sending) return state;
+  if (!state.deck || state.sending || reviewSendUnconfirmed(state) || state.staleReview ||
+      state.pendingReview === "unsaved" || state.pendingReview === "storage") return state;
+  if (state.reviewApp === "gmail" && (!gmailRecipientLines(state.deck.recipient).length ||
+      state.notes.some(note => note.after === undefined))) return setFlash(state, SEND_TEXT.gmail, now);
+  if (state.legacyReview === false && state.reviewApp === "t3" && state.screen !== "decision") {
+    return showDecisions(startReading(state));
+  }
   return {
     ...state,
     screen: "countdown",
@@ -963,7 +1107,7 @@ export function startCountdown(state: State, now: number): State {
 
 /** "Agree & send" from an inbox row: send without opening the deck. */
 export function startInboxCountdown(state: State, item: InboxItem, now: number): State {
-  if (state.sending) return state;
+  if (state.sending || !canAgreeFromInbox(item, state.legacyReview)) return state;
   return {
     ...state,
     screen: "countdown",
@@ -995,9 +1139,11 @@ export function countdownDue(state: State, now: number): boolean {
 /** Tap during the countdown cancels it: back to the review (or the inbox). */
 export function cancelCountdown(state: State): State {
   if (state.screen !== "countdown") return state;
+  if (state.message) return undoMessage(state);
   return {
     ...state,
-    screen: state.deck ? "review" : "inbox",
+    screen: state.decisionSend ? "decision" : state.deck ? "review" : "inbox",
+    decisionSend: false,
     countdownStartedAt: null,
     pendingSend: null,
     sending: false,
@@ -1050,6 +1196,7 @@ export function applyEdit(state: State, result: EditResult): State {
 }
 
 export function clearNotes(state: State, now: number): State {
+  if (reviewSendUnconfirmed(state)) return state;
   if (state.notes.length === 0) return setFlash(state, "No notes to clear", now);
   return remember(setFlash({ ...state, notes: [] }, "Notes cleared", now));
 }
@@ -1074,13 +1221,34 @@ export function markSent(state: State, now: number): State {
   return { ...state, sending: false, sent: true, sentAt: now, flash: null };
 }
 
+export function retainUnconfirmedReview(state: State): State {
+  if (!state.deck) return state;
+  const saved = remember(state);
+  const key = state.deck.threadId;
+  return { ...saved, drafts: { ...saved.drafts, [key]: { ...saved.drafts[key]!, sendUnconfirmed: true } } };
+}
+
+export function reviewChanged(state: State, message: string, now: number): State {
+  let saved = remember(state);
+  const threadId = saved.deck?.threadId;
+  const draft = threadId ? saved.drafts[threadId] : undefined;
+  if (threadId && draft?.notes.length && saved.deck) {
+    const previous = saved.olderDrafts[threadId] ?? [];
+    if (!previous.some(entry => sameSource(saved.deck!, entry) && JSON.stringify(entry.notes) === JSON.stringify(draft.notes))) {
+      saved = { ...saved, olderDrafts: { ...saved.olderDrafts, [threadId]: [...previous, draft] } };
+    }
+  }
+  return { ...sendFailed(saved, message, now), staleReview: message };
+}
+
 export function sendFailed(state: State, message: string, now: number): State {
   // A failed countdown returns to the review so the send row is one tap away;
   // never leave the user staring at a finished countdown.
   const fromCountdown = state.screen === "countdown";
   return {
     ...state,
-    screen: fromCountdown ? (state.deck ? "review" : "inbox") : state.screen,
+    screen: fromCountdown ? (state.decisionSend ? "decision" : state.deck ? "review" : "inbox") : state.screen,
+    decisionSend: false,
     countdownStartedAt: fromCountdown ? null : state.countdownStartedAt,
     pendingSend: fromCountdown ? null : state.pendingSend,
     sending: false,
@@ -1106,6 +1274,10 @@ export function finishSend(state: State): State {
     ...state,
     screen: "inbox",
     reading: null,
+    decisionSend: false,
+    live: null,
+    message: null,
+    transcribing: false,
     inbox,
     inboxFocus,
     deck: null,
@@ -1149,8 +1321,19 @@ export function setPersona(state: State, persona: SamplePersona): State {
 export function resetWorkspace(state: State): State {
   return {
     ...state,
+    pendingReview: undefined,
+    uncertainReview: undefined,
+    draftCheckFailed: false,
+    staleReview: undefined,
+    uncertainApproval: undefined,
+    outboundNotice: undefined,
+    outboundWords: undefined,
     screen: "inbox",
     reading: null,
+    decisionSend: false,
+    live: null,
+    message: null,
+    transcribing: false,
     loading: true,
     offline: false,
     offlineMessage: null,
@@ -1170,6 +1353,8 @@ export function resetWorkspace(state: State): State {
     notes: [],
     seen: [],
     drafts: {},
+    olderDrafts: {},
+    historyPage: 0,
     resolved: [],
     recordingStartedAt: null,
     asking: false,
@@ -1197,7 +1382,12 @@ export function draftFor(state: State, now: number): ReviewDraft | null {
   return {
     threadId: deck.threadId,
     sourceMessageId: deck.sourceMessageId,
-    notes: [...state.notes],
+    sourceVersion: versionOf(deck),
+    notes: state.notes.map(note => {
+      if (note.quote !== undefined || note.pointId.startsWith("s:")) return note;
+      const quote = deck.points.find(point => point.id === note.pointId)?.quote;
+      return quote ? { ...note, quote } : note;
+    }),
     seen: [...state.seen],
     updatedAt: new Date(now).toISOString(),
   };
@@ -1210,7 +1400,21 @@ export function draftFor(state: State, now: number): ReviewDraft | null {
  * highlighted instead of a stale `inboxFocus` from an earlier swipe.
  */
 export function press(state: State, now: number, listIndex?: number): PressResult {
-  if (state.screen === "reader") return { state: toggleReading(state, now) };
+  if (state.screen === "outline") return { state: openSection(state, now) };
+  if (state.screen === "reader") {
+    const page = state.reading && readerPage(state.reading.reader);
+    return { state: page?.detail === "code" ? showSource(state) : beginPicking(state) };
+  }
+  if (state.screen === "source") return { state: beginPicking(state) };
+  if (state.screen === "sentence") {
+    if (!state.pendingEdit && (state.staleReview || state.editResult?.error === SEND_TEXT.draft)) return { state, effect: { type: "retry-deck" } };
+    if (state.recordingStartedAt !== null) return { state, effect: { type: "record-stop" } };
+    if (state.transcribing || state.pendingEdit || !state.reading?.selected || state.worn === false) return { state };
+    return { state: { ...state, recordingStartedAt: now, flash: null }, effect: { type: "record-start" } };
+  }
+  if (state.screen === "decision") return decisionPress(state, now);
+  if (state.screen === "live") return livePress(state, now);
+  if (state.screen === "message") return messagePress(state, now);
   if (state.screen === "inbox") {
     if (state.loading || state.offline || state.inbox.length === 0) {
       return { state, effect: { type: "retry" } };
@@ -1227,6 +1431,7 @@ export function press(state: State, now: number, listIndex?: number): PressResul
       case "confirm":
         return { state: beginTaskStart(state), effect: { type: "task-start" } };
       case "error":
+        if (task.blocked) return { state };
         // Back to the confirm line: one more tap tries again.
         return { state: { ...state, task: { ...task, phase: "confirm", error: undefined } } };
       case "started":
@@ -1252,6 +1457,7 @@ export function press(state: State, now: number, listIndex?: number): PressResul
     if (state.ask) return { state: jumpToAsk(state) };
     const point = deck.points[state.focus];
     if (!point) {
+      if (state.staleReview) return { state, effect: { type: "retry-deck" } };
       // The Send row starts the undo countdown, never a preview screen.
       return { state: startCountdown(state, now) };
     }
@@ -1303,9 +1509,19 @@ function pressCatchUp(state: State, deck: Deck, now: number): PressResult {
   return { state, effect: { type: "open", index } };
 }
 
-export function doubleTap(state: State): PressResult {
-  if (state.screen === "reader") return { state: { ...pauseReading(state), screen: "review" } };
+export function doubleTap(state: State, now = Date.now()): PressResult {
   if (state.sending) return { state };
+  if (state.screen === "sentence") return { state: state.pendingEdit ? state : finishPicking(state, now) };
+  if (state.screen === "source") return { state: closeSource(state) };
+  if (state.screen === "outline") return { state: backToInbox(state) };
+  if (state.screen === "reader") {
+    if (state.reading?.sections.length) return { state: showOutline(state) };
+    const page = state.reading && readerPage(state.reading.reader);
+    return { state: page?.detail === "source" ? showSource(state) : backToInbox(pauseReading(state)) };
+  }
+  if (state.screen === "decision" || state.screen === "live" || state.screen === "message" || state.screen === "older-notes") {
+    return { state: backFromThreadFlow(state, now) };
+  }
   if (state.screen === "inbox") {
     return { state, effect: { type: "exit" } };
   }

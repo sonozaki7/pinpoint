@@ -1,43 +1,46 @@
-# Interaction budget: never more work than the phone
+# Interaction budget: no more work than the phone
 
-Owner rule (2026-11-27): if any Pinpoint flow takes more effort than doing the same thing on a phone, people stop wearing it, and judges notice. Every flow below has a gesture budget. Tests in `apps/glasses/test/budget.test.ts` drive the real state machine with scripted inputs and fail if a flow goes over budget.
+The first tap opens the item. Just reading it needs no more gestures.
+Neither the outline, automatic page turns nor the end of an answer sends
+anything. A word on the one-row footer names what each pictured gesture
+does. During automatic reading, the footer disappears after a short
+introduction and comes back when paused without moving the text.
 
-Gestures: **scroll** (ring swipe), **tap**, **double-tap** (back), **hold** (menu). Speaking one short sentence counts as **voice**.
-
-## Rules
-
-1. **Start where it matters.** Opening an item puts the cursor on the first line Pinpoint flagged (the flag icon, CHECK in words). A question opens straight on its answer options, with the recommended one focused. With no flags, the cursor starts on line 1.
-2. **Move on by yourself.** After a note or an answer, the cursor jumps to the next flagged line, or to Send if none is left. After sending, Pinpoint returns to the inbox with the cursor on the next item that needs you. The user never scrolls to find Send.
-3. **Never confirm what you've already seen.** No preview screens and no second review passes. A send is confirmed by a 5-second "Sending… tap to undo" countdown, not by another tap.
-4. **Your words, applied exactly, shown in place.** A spoken fix to a draft sentence shows the new sentence on the same screen at once ("Now: …").
-5. **Voice stops itself.** Recording ends after about 1.2 s of silence (tapping also stops it). Maximum 30 s.
-6. **One obvious next action per screen,** written in words in the footer.
-7. **The phone is never required.** It is only the optional escape hatch (Read on phone).
-8. **No silent waits.** Anything over 1 s shows "Working…"; a page still being prepared shows as "preparing" in the inbox so the user can handle another item.
-9. **Icons say who and where; words say what (owner rule, 2026-11-28).** The service is drawn as its own mark (T3 Code, Gmail, Notion, Telegram), the project as a lettered tile, and a line's state as an icon beside the word that names it. Numbers, summaries, labels and the footer stay words: an icon that nobody has learned (a flag, a clock, a hold ring) is not a meaning. The first version replaced those words with icons and was not readable; a real mark is recognised, an invented symbol is not.
-10. **One control structure.** A coding-agent thread, a Gmail draft and a Notion page share the same gestures, hold menu, pictograms and keys (`shared/controls.ts`): `j`/`k` move, `Enter` opens, `Esc`/`u` go back, `e` agrees, `c` starts a task, `/` asks. Only the Send destination's icon differs. Per-line control is unchanged: every point still takes its own note.
-
-## Budgets (from opening the item to done)
-
-| Flow | Phone today | Pinpoint budget |
+| Job | Budget | What happens |
 |---|---|---|
-| Agent plan, one flagged mistake | unlock, open, scroll, type, send ≈ 10+ taps + typing | 3 taps + 1 voice |
-| Agent plan, mistake not flagged (step 4 of 7) | same | 3 taps + 3 scrolls + 1 voice |
-| Agent question (pick an option) | ≈ 5 taps | 2 taps |
-| Gmail draft, fix one detail | ≈ 10 taps + typing | 3 taps + 1 voice |
-| Gmail draft or Notion page, nothing wrong | ≈ 5 taps | open + read (scrolls) + 1 tap; or from the inbox: hold → Agree (2 gestures) |
-| Notion page, one comment | ≈ 8 taps + typing | 3 taps + 1 voice |
-| Back to the next item after sending | n/a | 0 (automatic) |
-| Mistake on a routine (folded) line | same as above | + 1 tap (open "+6 routine") |
-| Ask a question about the output | scroll and search the text | hold + tap + 1 voice |
-| Hand off a new task to an agent | unlock, open the agent app, type | hold + tap + 1 voice + tap |
-| Catch up ("Since you looked"), mark seen | open each agent's thread | open + read, hold + tap |
-| Put the glasses on and see what needs you | unlock, open an app | 0 (wear detection) |
+| Open T3 output and read it to the end | **0 after opening** | Outline starts after about 4 seconds on long sectioned answers; short or unsectioned answers start directly. Each page has its own dwell. |
+| Jump to a section | **Swipes to the section + 1 tap** | First swipe stops the outline countdown; tap opens the selected heading. Skipped pages are disclosed at Decide. |
+| Correct a sentence | **2 taps + swipes to the sentence + 1 voice** | Pick, move if needed, tap to speak. Voice stops on silence; the note remains at its source. |
+| Send the notes | **1 tap from Decide** | **Send N changes** is first when there are notes for the displayed version. |
+| Approve a proposal | **1 tap from Decide** | Only an idle T3 answer with a verified version and no unsent notes. For a non-proposal, swipe once from Reply first. |
+| Reply | **1 tap on Reply + 1 voice** | Talk once. Short replies show the words during Undo; long ones can be reviewed by page. |
+| Steer from Live | **1 tap + 1 voice** | **Steer now** targets the run displayed. A definite late rejection requires separate intent to send the words as a reply. |
+| Open fresh output | **1 tap from Live** | Tap **Read reply**. |
 
-## Where the first version broke the budget (all fixed, Nov 27)
+The same swipe, tap and double-tap controls work without the hold menu.
+Hold offers optional pacing, early decisions and full text.
 
-- A preview screen asks for a second tap before sending → replaced by the undo countdown.
-- Recording needs a tap to stop → silence detection.
-- The user must scroll past every remaining line to reach Send → auto-advance.
-- Questions open on the point list, then the options → open on the options.
-- After sending, the user taps back to the inbox → automatic return to the next item.
+## Long-answer rehearsal
+
+These timings are calculated from the actual pages, including the 4-second
+outline when applicable. They don't include time while hidden or physical
+device transport delays.
+
+| | First pass | Second pass |
+|---|---:|---:|
+| Pages | 22 | 14 |
+| At 120 words/minute | 4m 43s | 4m 34s |
+| At 150 words/minute | 3m 52s | 3m 44s |
+| At 180 words/minute | 3m 18s | 3m 10s |
+
+The manifest-check sentence moved from page 14 to **page 9** and still
+fits on two lines. From that page, tap once and swipe twice to select it,
+then tap to speak. From the opening outline, **Recommendation** is two
+swipes and one tap away, starts on page 8, and has three pages. Going
+straight there and reading to the end shows **Not shown: 7 pages** without
+making approval a two-step action.
+
+`apps/glasses/test/thread-reader.test.ts` checks the reader, outline,
+sentence, version and error budgets. `apps/glasses/test/budget.test.ts`
+still checks the point-list, structured answers, catch-up and new-task
+budgets.

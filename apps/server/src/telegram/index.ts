@@ -17,7 +17,7 @@ import {
   AGREE_PREFIX,
   ANSWER_PREFIX,
   APPROVE_PREFIX,
-  MAIL_PREFIX,
+  MAIL_PREFIX, mailOfferRef, type MailPreview, PROTECTED_REVIEW_PREFIX, reviewButtonRef, type ReviewButton,
   handleCallbackQuery,
 } from './callbacks.js';
 import {
@@ -80,6 +80,7 @@ export { TelegramApiError } from './transport.js';
 export interface TelegramEnv {
   TELEGRAM_BOT_TOKEN?: string | undefined;
   TELEGRAM_CHAT_ID?: string | undefined;
+  PINPOINT_TELEGRAM_USER_IDS?: string | undefined;
   /** Aliases accepted for the server's parsed config object (src/core/env.ts). */
   telegramToken?: string | undefined;
   telegramBotToken?: string | undefined;
@@ -90,16 +91,18 @@ export interface TelegramEnv {
 
 export interface NotifierOptions {
   /** Called when the phone taps "✅ Agree all"; receives the thread id. */
-  onAgreeAll(threadId: string): Promise<void>;
+  protectedReviewCallbacks?: boolean;
+  onAgreeAll(threadId: string, requestKey?: string, sourceVersion?: string): Promise<void>;
   /**
    * Called when a question card option is tapped. The server should wire this to the
    * same answer path the glasses use. Without it, question cards show no option buttons.
    */
-  onAnswer?(threadId: string, pointId: string, option: string): Promise<void>;
+  onAnswer?(threadId: string, pointId: string, option: string, requestKey?: string, sourceVersion?: string): Promise<void>;
   /** Called when "✅ Approve" is tapped on a Notion card. */
-  onApprove?(threadId: string): Promise<void>;
-  /** Called when the phone confirms "Send" on a Gmail draft. */
-  onSend?(threadId: string): Promise<void>;
+  onApprove?(threadId: string, requestKey?: string, sourceVersion?: string): Promise<void>;
+  /** Gmail as-written confirmation. Both hooks are required to show the button. */
+  onSend?(threadId: string, sourceMessageId: string, sourceVersion: string, requestKey: string, revision: string): Promise<void>;
+  onCheckMail?(threadId: string, sourceMessageId: string, sourceVersion: string): Promise<MailPreview>;
   /** Called when Telegram refuses a quote and the note is posted as a plain reply. */
   onQuoteFallback?(info: { quote: string; text: string; reason: string }): void;
   /** Override for tests; defaults to apps/server/.data. */
@@ -170,10 +173,15 @@ export function createTelegramNotifier(env: TelegramEnv, opts: NotifierOptions):
   const token = pick(env.TELEGRAM_BOT_TOKEN, env.telegramBotToken, env.telegramToken);
   const configuredChatId = pick(env.TELEGRAM_CHAT_ID, env.telegramChatId);
   const dryRun = token.length === 0;
+  const protectedReviewCallbacks = !dryRun || opts.protectedReviewCallbacks === true;
   if (!dryRun && !configuredChatId) {
     throw new Error('TELEGRAM_CHAT_ID is required when TELEGRAM_BOT_TOKEN is set');
   }
 
+  const allowedRaw = (env.PINPOINT_TELEGRAM_USER_IDS ?? process.env.PINPOINT_TELEGRAM_USER_IDS ?? '').trim();
+  const allowed = allowedRaw.split(/[,\s]+/).filter(Boolean);
+  // Invalid nonempty config is fail-closed, never treated as unset.
+  const allowedUserIds = allowedRaw ? new Set(allowed.every((id) => /^[1-9][0-9]{0,15}$/.test(id)) ? allowed : []) : undefined;
   const chatId = configuredChatId || '-1001234567890';
   const envDataDir = typeof env.dataDir === 'string' && env.dataDir.trim() ? env.dataDir.trim() : '';
   const dataDir = opts.dataDir ?? (envDataDir || fileURLToPath(new URL('../../.data/', import.meta.url)));
@@ -256,6 +264,8 @@ export function createTelegramNotifier(env: TelegramEnv, opts: NotifierOptions):
     deck: Deck,
     source?: SourceRef,
     link?: string,
+    reviewClosed = false,
+    mailClosed = false,
   ): {
     keyboard: InlineKeyboard;
     answerPointId?: string;
@@ -263,13 +273,24 @@ export function createTelegramNotifier(env: TelegramEnv, opts: NotifierOptions):
   } {
     const rows: InlineButton[][] = [];
     const app = source?.app ?? thread.app ?? 't3';
+    const version = deck.sourceVersion;
+    const actionData = (
+      kind: ReviewButton, legacy: string, index?: number, selection?: readonly [string, string],
+    ): string | undefined => {
+      if (!protectedReviewCallbacks) return legacy;
+      if (reviewClosed || !link || !version || source?.sourceMessageId !== deck.sourceMessageId) return undefined;
+      const ref = reviewButtonRef(thread.threadId, version, kind, index, selection);
+      return `${PROTECTED_REVIEW_PREFIX}${kind}:${ref}${index === undefined ? '' : ':' + index}`;
+    };
 
     if (app === 'notion') {
       const row: InlineButton[] = [];
       if (opts.onApprove) {
-        const data = `${APPROVE_PREFIX}${thread.threadId}`;
-        assertCallbackData(data);
-        row.push({ text: '✅ Approve', callback_data: data });
+        const data = actionData('approve', `${APPROVE_PREFIX}${thread.threadId}`);
+        if (data) {
+          assertCallbackData(data);
+          row.push({ text: '✅ Approve', callback_data: data });
+        }
       }
       if (source?.target?.link) row.push({ text: '📄 Read page', url: source.target.link });
       if (row.length > 0) rows.push(row);
@@ -279,10 +300,11 @@ export function createTelegramNotifier(env: TelegramEnv, opts: NotifierOptions):
     if (app === 'gmail') {
       const row: InlineButton[] = [];
       if (source?.target?.link) row.push({ text: '📄 Read draft', url: source.target.link });
-      if (opts.onSend) {
-        const data = `${MAIL_PREFIX}${thread.threadId}`;
+      if (!mailClosed && opts.onSend && opts.onCheckMail && allowedUserIds?.size && link && source?.target?.recipient &&
+          deck.sourceVersion && source.sourceMessageId === deck.sourceMessageId) {
+        const data = MAIL_PREFIX+mailOfferRef(thread.threadId,source.sourceMessageId,deck.sourceVersion);
         assertCallbackData(data);
-        row.push({ text: '✉️ Send as written', callback_data: data });
+        row.push({text:'✉️ Send as written',callback_data:data});
       }
       if (row.length > 0) rows.push(row);
       return { keyboard: { inline_keyboard: rows } };
@@ -294,18 +316,21 @@ export function createTelegramNotifier(env: TelegramEnv, opts: NotifierOptions):
 
     if (question?.options) {
       question.options.forEach((option, index) => {
-        const data = `${ANSWER_PREFIX}${thread.threadId}:${index}`;
+        const data = actionData('answer', `${ANSWER_PREFIX}${thread.threadId}:${index}`, index, [question.id, option]);
+        if (!data) return;
         assertCallbackData(data);
         rows.push([{ text: option, callback_data: data }]);
       });
     }
 
-    const agreeData = `${AGREE_PREFIX}${thread.threadId}`;
-    assertCallbackData(agreeData);
-    rows.push([
-      { text: '✅ Agree all', callback_data: agreeData },
-      ...(link ? [{ text: '📄 Read full plan', url: link }] : []),
-    ]);
+    const agreeData = actionData('agree', `${AGREE_PREFIX}${thread.threadId}`);
+    const footer: InlineButton[] = [];
+    if (agreeData) {
+      assertCallbackData(agreeData);
+      footer.push({ text: '✅ Agree all', callback_data: agreeData });
+    }
+    if (link) footer.push({ text: '📄 Read full plan', url: link });
+    if (footer.length) rows.push(footer);
 
     return {
       keyboard: { inline_keyboard: rows },
@@ -623,7 +648,8 @@ export function createTelegramNotifier(env: TelegramEnv, opts: NotifierOptions):
     const first = current.parts[0];
     if (current.headerMessageId === undefined || !first) return current;
     const link = messageLink(chatOf(current), first.messageId, current.topicId);
-    const { keyboard, answerPointId, answerOptions } = cardKeyboard(thread, deck, source, link);
+    const reviewClosed = Boolean(current.reviewAction && current.reviewAction.sourceVersion === deck.sourceVersion);
+    const { keyboard, answerPointId, answerOptions } = cardKeyboard(thread, deck, source, link, reviewClosed, current.mailSendClosed || current.mailConfirmation?.status === 'sending');
     const key = `${first.messageId}|${JSON.stringify(keyboard.inline_keyboard)}`;
     if (current.cardKeyboardKey === key) return current;
 
@@ -635,6 +661,10 @@ export function createTelegramNotifier(env: TelegramEnv, opts: NotifierOptions):
     return (
       (await saveRecord(thread.threadId, (record) => {
         record.cardKeyboardKey = key;
+        record.sourceVersion = source?.sourceMessageId === deck.sourceMessageId ? deck.sourceVersion : undefined;
+        if (record.app === 'gmail') {
+          record.recipient = source?.target?.recipient;
+        }
         record.answerPointId = answerPointId;
         record.answerOptions = answerOptions;
       })) ?? current
@@ -742,7 +772,7 @@ export function createTelegramNotifier(env: TelegramEnv, opts: NotifierOptions):
     const withSource = await postSource(thread, withCard, source);
     // The agent card's "Read full plan" needs the posted full-text message id; the
     // Notion/Gmail buttons already carry their own links on the first send.
-    if (app === 't3') await refreshCardKeyboard(thread, deck, withSource, source);
+    if (app === 't3' || app === 'gmail' || protectedReviewCallbacks) await refreshCardKeyboard(thread, deck, withSource, source);
     await saveRecord(thread.threadId, (next) => {
       next.title = thread.title;
       next.project = thread.project ?? '';
@@ -973,23 +1003,32 @@ export function createTelegramNotifier(env: TelegramEnv, opts: NotifierOptions):
 
     const instance = new Bot(token, { client: { timeoutSeconds: 20 } });
     instance.on('callback_query', async (ctx) => {
+      const message = ctx.callbackQuery.message;
+      // Inline callbacks, DMs and other groups have no authority to act.
+      if (!message || String(message.chat.id) !== chatId) {
+        await ctx.answerCallbackQuery({ text: 'This button is not available here.' }).catch(() => undefined);
+        return;
+      }
       await handleCallbackQuery(
         {
           chatId,
           transport,
           store,
+          protectedReviewCallbacks,
           onAgreeAll: opts.onAgreeAll,
+          allowedUserIds,
           ...(opts.onAnswer ? { onAnswer: opts.onAnswer } : {}),
           ...(opts.onApprove ? { onApprove: opts.onApprove } : {}),
-          ...(opts.onSend ? { onSend: opts.onSend } : {}),
+          ...(opts.onSend && opts.onCheckMail ? {onSend:opts.onSend,onCheckMail:opts.onCheckMail} : {}),
           setTopicStatus,
           nowIso,
         },
-        { id: ctx.callbackQuery.id, data: ctx.callbackQuery.data },
+        { id: ctx.callbackQuery.id, data: ctx.callbackQuery.data, userId: String(ctx.from.id),
+          message: { chatId: String(message.chat.id), id: message.message_id } },
       );
     });
-    instance.catch((error) => {
-      console.error(`[telegram] update handler failed: ${errorMessage(error)}`);
+    instance.catch(() => {
+      console.error('[telegram] update handler failed');
     });
     // Validate the token before reporting live, so /api/health can show a real error
     // instead of `ok` while polling silently fails in the background.

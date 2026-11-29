@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Deck, Point, ReviewDraft } from '../../../../shared/contract.js';
 import type { AttentionSource, AttentionThread } from '../core/types.js';
+import { isFreeSentence } from '../core/sentences.js';
+import { redactDisplayText } from '../core/redact.js';
 import { verifyQuote } from '../core/splitter/verify.js';
 import { clipText, makeGlance, oneLine, stripInlineMarkdown, toAscii } from '../core/text.js';
 
@@ -104,6 +106,22 @@ export function buildSampleReply(input: SampleReplyInput): SampleReply {
         parts.push(`Point ${point.index}: ${text.length > 0 ? text : 'Noted.'}`);
       }
       parts.push('The rest looks good.');
+    }
+  }
+
+  const sentenceNotes = input.draft.notes.filter((note) => isFreeSentence(note.pointId));
+  if (sentenceNotes.length) {
+    // Full reading copy includes every note, not just the few glance lines.
+    // Do not imply work was started or the reviewed plan was approved.
+    parts.splice(0, parts.length, 'Sample reply: I received your sentence feedback.');
+    for (const note of notes) {
+      parts.push(`${labelFor(byId.get(note.pointId)!)}: ${redactDisplayText(noteText(note))}`);
+    }
+    for (const note of sentenceNotes) {
+      const quote = redactDisplayText(oneLine(note.quote ?? ''));
+      const feedback = redactDisplayText(oneLine(note.text ?? note.option ??
+        (note.verdict === 'object' ? 'Do not proceed as written.' : 'Noted.')));
+      parts.push(`Selected sentence: “${quote}” Feedback: ${feedback}`);
     }
   }
 

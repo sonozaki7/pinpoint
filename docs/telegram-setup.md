@@ -34,7 +34,7 @@ Inside each topic:
    🟡 Needs you: Notion page, 6 points     🟡 Needs you: draft to Priya, 6 lines
    Launch post: Pinpoint 1.0              Re: Acme contract - net-45 terms
    ...
-   Approve it on your G2, or:             Send it from your G2, or:
+   Approve it on your G2, or:             Open this draft in Gmail.
    ```
 
    Buttons:
@@ -42,9 +42,8 @@ Inside each topic:
      message). A question card shows its options as buttons.
    - Notion: **✅ Approve** (sets the page status to Approved) and **📄 Read page**
      (opens the page).
-   - Gmail: **📄 Read draft** (opens the draft) and **✉️ Send as written**. Sending
-     always asks on the phone first: `Send to Priya as written?` with **Send** and
-     **Cancel**, because an email cannot be unsent.
+   - Gmail: **📄 Read draft** (opens the draft in Gmail). Telegram does not
+     offer Send or confirmation buttons.
 
    A question option tapped in Telegram takes the same path as answering on the
    glasses: the answer is saved, sent to the agent, and the card becomes
@@ -182,13 +181,12 @@ TELEGRAM_CHAT_ID=-1001234567890123
    - the card `🟡 Needs you: plan, 7 steps` with **✅ Agree all** and
      **📄 Read full plan**; a Notion card says `🟡 Needs you: Notion page, 6 points`
      with **✅ Approve** and **📄 Read page**; a Gmail card says
-     `🟡 Needs you: draft to Priya, 6 lines` with **📄 Read draft** and
-     **✉️ Send as written**;
+     `🟡 Needs you: draft to Priya, 6 lines` with **📄 Read draft** only;
    - the full source text below it, silent and collapsed when long.
 5. Tap **✅ Agree all**: the buttons disappear, the card becomes
    `✅ Agreed from Telegram`, and the review is sent to T3. Tap a question option: the
-   card becomes `✅ Answered from Telegram: Wait until Monday`. Tap **✉️ Send as written**
-   then **Cancel** once: the topic stays open and no email leaves.
+   card becomes `✅ Answered from Telegram: Wait until Monday`. Any old Gmail
+   action button says **Open this draft in Gmail.** and sends nothing.
 6. Send a review from the glasses. Each note appears as a silent quote-reply under the
    sentence it refers to, followed by the summary and a receipt, and the card becomes
    `✅ Reviewed from G2: 1 change sent` (or the receipt's own line).
@@ -250,8 +248,6 @@ the live topic ids.
 | Topic names start with 🟡 / ✅ / ⚠️ | Telegram refused a custom topic icon | Expected fallback; the module stopped trying icons for this process. Restart to retry |
 | No "Agree all" buttons | The card was already reviewed, or the message was edited by hand | Send a new attention message; the card is rebuilt on the next agent message |
 | Notion card has no Approve button | The server did not pass `onApprove` to the notifier | Start the current server; the hook is wired in `src/index.ts` |
-| Gmail card has no Send button | The server did not pass `onSend` | Start the current server; the hook is wired in `src/index.ts` |
-| Confirmation asks again after Cancel | The card itself was tapped again | Cancel only edits the confirmation; tap the card's **✉️ Send as written** again to restart |
 | Button spins forever | The server is not polling callbacks, or the review could not be sent to T3 | Confirm the server started the notifier (`start()`); check the server log for `onAgreeAll failed` |
 | Nothing appears in Telegram | Token empty (dry-run), or bot not restarted after editing `.env` | Check `/api/health`; restart the server |
 
@@ -267,7 +263,7 @@ the live topic ids.
   contains it and falls back to a plain reply when Telegram refuses. The fallback is
   reported through the `onQuoteFallback` hook (and a server warning).
 - **Notifications.** Only the card and the read-on-phone message notify. The full text,
-  every review note, the summary, the receipt, the Gmail confirmation and the
+  every review note, the summary, the receipt and the
   `🤖 Agent replied` message are silent (`disable_notification`).
 - **Threads live in memory of the group.** The bot cannot read older chats or messages it
   did not receive; everything it needs is in the topics it created and in
@@ -282,7 +278,7 @@ the live topic ids.
 ## For the team (how the server uses it)
 
 `apps/server/src/telegram/index.ts` exports
-`createTelegramNotifier(env, { onAgreeAll, onAnswer, onApprove, onSend })`,
+`createTelegramNotifier(env, { onAgreeAll, onAnswer, onApprove })`,
 which returns `{ mode, onAttention, onReviewSent, onAgentReply, readOnPhone, start, stop }`:
 
 ```ts
@@ -292,8 +288,6 @@ const telegram = createTelegramNotifier(env, {
   onAnswer: (threadId, pointId, option) => service.answer(threadId, pointId, option),
   // Notion: clear notes and send, so the page status becomes Approved.
   onApprove: (threadId) => service.approve(threadId),
-  // Gmail: only called after the phone's Send confirmation.
-  onSend: (threadId) => service.sendFromTelegram(threadId),
 });
 
 await telegram.start(); // posts/pins the legend once, then long-polls the buttons
@@ -339,6 +333,28 @@ const { notifier } = await loadTelegramNotifier(env, {
   },
   onAnswer: (threadId, pointId, option) => service.answer(threadId, pointId, option),
   onApprove: (threadId) => service.approve(threadId),
-  onSend: (threadId) => service.sendFromTelegram(threadId),
 });
 ```
+
+
+### Limit who can act from Telegram
+
+Set `PINPOINT_TELEGRAM_USER_IDS` on the desk to a comma-separated list of
+numeric Telegram **user IDs** (not usernames and not the group ID). Use
+your own ID and only add people who are authorized to act on this desk.
+The configured group is still required. Restart the desk for changes to
+take effect.
+
+When this list is set, other people in the group cannot use action buttons.
+Telegram does not send Gmail drafts, regardless of this setting. Old Gmail
+buttons say **Open this draft in Gmail.** When the list is unset, other
+Telegram actions keep their existing group behavior. The bot currently listens to button
+callbacks, not free-text Telegram replies.
+
+### Review buttons after a desk update
+
+Use the current review card; old Agree, Approve and Answer buttons do not
+have a reviewed version and cannot send. The desk records each current
+card's action before contacting the app, so a repeat tap does not send again.
+If Telegram says **Send unconfirmed**, check the named app; the old button
+cannot retry the send.
