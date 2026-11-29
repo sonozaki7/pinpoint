@@ -14,13 +14,18 @@ export type Chapter = typeof chapters[number];
 type Service = 't3' | 'notion' | 'gmail';
 export type Rect = {x: number; y: number; w: number; h: number};
 export type StoryBeat = {
-  id: string; ms: number; view: 'hook' | 'display' | 'proof' | 'close';
+  id: string; ms: number; view: 'hook' | 'display' | 'proof' | 'setup' | 'close';
   chapter?: Chapter; service?: Service; heading?: string; caption?: string;
   narration?: string; evidence?: string;
+  setupStep?:1|2|3;setupText?:string;setupCommand?:string;
 };
 export const story = [
   {id:'long-plan', ms:6500, view:'proof', service:'t3', evidence:'original-plan', caption:'Can I catch the one line I’d change?', narration:'My agent wrote about {words} words for our release.'},
   {id:'hook', ms:7300, view:'hook', heading:'A few lines at a time.', caption:'Pinpoint 1.2 · A release fix on a walk', narration:'I’m on a walk. A few lines at a time. Can I catch the one I’d change?'},
+  {id:'setup-access',ms:5500,view:'setup',setupStep:1,heading:'Configure local T3 access.',setupText:'Local API URL · access token · allowed projects',narration:'First, set up T3 access on my Mac.'},
+  {id:'setup-desk',ms:4500,view:'setup',setupStep:2,heading:'Start Pinpoint Desk.',setupCommand:'cd apps/server\nnpm run desk',narration:'Then run Pinpoint Desk.'},
+  {id:'setup-connect',ms:4000,view:'setup',setupStep:3,caption:'Code entry omitted for privacy. Public example shown.',narration:'Use its one-time code to connect.'},
+  {id:'setup-ready',ms:3000,view:'setup',setupStep:3,caption:'My existing T3 threads appear.',narration:'My T3 threads appear.'},
   {id:'small-screen', ms:4000, view:'display', chapter:'Read', caption:'Approve or decline isn’t enough.', narration:'Reading is the hard part.'},
   {id:'read', ms:33000, view:'display', chapter:'Read', narration:'The pages turn by themselves. I can read before I act.'},
   {id:'change-why', ms:5000, view:'hook', chapter:'Change', heading:material.change.why, narration:material.change.why},
@@ -43,6 +48,13 @@ export const story = [
   {id:'close', ms:11000, view:'close', heading:'Read it. Point. Say it.', caption:'pinpoint.qolso.com', narration:'Read it. Point. Say it.'},
 ] as const satisfies readonly StoryBeat[];
 
+export function storyFor(edition?:'judges'):readonly StoryBeat[]{
+  return story.filter(b=>b.view!=='setup'||edition==='judges').filter(b=>edition!=='judges'||!['change-why','reply-why'].includes(b.id))
+    .map(b=>edition==='judges'&&b.id==='hook'?{...b,caption:'Developer, reviewing a release on a walk.',
+      narration:'Instead of starting another Even AI chat, Pinpoint lets me pinpoint a line and steer the T3 work already running on my Mac.'}:
+      edition==='judges'&&b.id==='reply'?{...b,narration:'The package check is done. I keep the real phone test open.'}:b);
+}
+
 export type ShotId = typeof story[number]['id'];
 export type CaptureRef = {path:string; width:number; height:number};
 export type Segment = {
@@ -54,13 +66,15 @@ export type Segment = {
 export type VoiceFile = {src:string; atMs:number; ms:number};
 export type Claim = {take?:string; resultId:string; visible:string};
 export type ProofChoice = {kind:'screen'}|{kind:'readback';record:string};
-export type Take = CaptureRef & {timeline:string; startedAtUnixMs?:number; surface:'g2-simulator' | Service; videoZeroMs:number;
+export type Take = CaptureRef & {timeline:string; startedAtUnixMs?:number; surface:'g2-simulator' | 'connection' | Service; videoZeroMs:number;
+  connectionStage?:'form'|'inbox';
   reviewedPrefix?:{review:string;throughMs:number;confirmedThrough?:'send-change'|'steer'};
   reviewedSegment?:{review:string;fromMs:number;throughMs:number;sentResultId:string}};
 // Only reviewed, film-safe media goes in public/live-take/. Paths in this manifest
 // are relative to public/. IDs are local, non-private references, not account data.
 export type WaitCut = {take:string; fromMs:number; toMs:number}|{from:{take:string; atMs:number}; to:{take:string; atMs:number}};
 export type TakeManifest = {
+  edition?:'judges';connectionReview?:string;
   takes: Record<string, Take>;
   shots: Partial<Record<ShotId, {ms?:number; source?:Segment; proof?:ProofChoice; caption?:string; wait?:WaitCut}>>;
   claims: Record<string, Claim>;
@@ -85,6 +99,7 @@ export type ResolvedBeat = StoryBeat & {
   proofDesign?:'screen'|'readback'; readback?:ReadbackCard; proofFixtureText?:string;
 };
 export type FilmProps = {
+  edition?:'judges';
   mode:'preview'|'final'; opticsQA?:{look:'before'|'after';hideHud?:boolean}; beats:ResolvedBeat[]; durationMs:number;
   // Final props are produced only after file/receipt/clock checks.
   checked?:true; endReceipt?:string; voiceDisclosure?:string; click?:string;

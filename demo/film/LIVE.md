@@ -157,6 +157,32 @@ node scripts/render-live.mjs benchmark  # 1080p test at 4/6/8 workers; no film e
 
 The gallery also exports the paired T3 steer, Notion and Gmail proof styles to `../out/pinpoint-live-proof-designs/` (test text / clearly marked placeholders), plus the opening answer readback layout. It includes 390 px versions of READ, CHANGE and STEER, plus a landscape-phone reduction of READ. Current proof slots are deliberately unfilled. Recheck the actual text with those captures installed.
 
+## Small judge-information edition
+
+The `judges` edition is a small revision, not a redesign. It preserves the existing visual system, main release-review story, 34-second normal-speed READ, all actual action/speech clocks, and closing disclosure. It adds only the information requested for judging:
+
+- One positive sentence about the verified distinction: “Instead of starting another Even AI chat, Pinpoint lets me pinpoint a line and steer the T3 work already running on my Mac.” No claim that Even AI lacks custom agents, tool connections, or auto-scroll.
+- About 17 seconds of setup: configure local T3 access/allowed projects on the Mac, run `cd apps/server` then `npm run desk`, use the phone's **Connect your computer** form, and observe the real connected T3 inbox. The first two are clearly labelled setup instructions, not invented account screens. The form/inbox are actual before/after states, not a recording of secret entry.
+- A clearer narrow outcome in the existing result/close: the finished-package check was implemented and checked; the real phone/G2 test remains human work. This is supported by the actual completed output and does not claim that every actor test passed or that the actor deployed anything.
+
+The code-shaped text in the empty form is its public static placeholder; the field was independently observed blank. Actual code entry was not captured and is explicitly labelled as omitted. The connected inbox uses a literal top-of-viewport crop to retain connected status and the relevant release-review row; no glyph is erased or rewritten. Original PNGs, status receipt hashes and crop coordinates remain in the review provenance.
+
+Main workflow footage remains recorded 1.2.0 / `09e3ce8`. New connection states use the actual deployed 1.2.1 / `5dbdde7` assets; the old 1.2.0 UI-label discrepancy is explicitly retained in the source review, not relabelled in pixels. The later 1.2.2 label fix is a separate product release.
+
+```sh
+# Root-reviewed source folder contains status.json, the two original PNGs,
+# and the approved certificate copied as connection-review.json.
+node scripts/ingest-live.mjs connection ../out/judges-connection-package connection-judges --reviewed-connection --inbox-crop 0,0,576,142
+PINPOINT_FILM_STEM=pinpoint-judges node scripts/render-live.mjs check live-take-judges.json
+PINPOINT_FILM_STEM=pinpoint-judges node scripts/render-live.mjs judge-details live-take-judges.json
+# Low-resolution changed-intro motion draft; not a final or evidence substitute.
+PINPOINT_FILM_STEM=pinpoint-judges node scripts/render-live.mjs final-draft live-take-judges.json
+PINPOINT_FILM_STEM=pinpoint-judges node scripts/render-live.mjs final live-take-judges.json
+PINPOINT_FILM_STEM=pinpoint-judges node scripts/finish-live.mjs live-take-judges.json
+```
+
+The reviewed edit is 179.206 seconds before codec-tail rounding, strictly below three minutes. It recovers setup time from the two repeated why cards and shorter, still-readable proof holds; no actual G2 action, prepared voice clip or reading speed is accelerated. `pinpoint-judges` outputs are separate from the previous published film and `pinpoint-live` local bundle. The working direction is in [creative-brief.md](creative-brief.md).
+
 ## Sources and licences
 
 - Eye-level stills: Dr. Mohammad Hoque’s [dawn street](https://www.pexels.com/photo/empty-urban-street-with-modern-buildings-at-dawn-31846889/), Alvin & Chelsea’s [pedestrian crossing](https://www.pexels.com/photo/pedestrian-crossing-in-partially-sun-shadow-17318333/) and Rachel Claire’s [café photograph](https://www.pexels.com/photo/cup-of-coffee-on-a-table-by-the-window-facing-the-street-in-a-cafe-5865683/). All use the [Pexels License](https://www.pexels.com/license/); previously credited in `CREDITS.md`. The existing park stock clip is aerial, so it is **not used**.

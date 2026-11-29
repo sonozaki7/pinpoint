@@ -1,5 +1,5 @@
 import {
-  boxes, fps, story, previewEvents, nativePreview, requiredDisclosure, disclosureStartMs,
+  boxes, fps, story, storyFor, previewEvents, nativePreview, requiredDisclosure, disclosureStartMs,
   type FilmProps, type ResolvedBeat, type RecordedTake, type TakeManifest,
   type ShotId, type StoryBeat, type Guide, type VoiceFile, type Rect,
 } from './data.ts';
@@ -67,6 +67,8 @@ export function compileEdit(mode:FilmProps['mode'], manifest?:TakeManifest,
   if (mode==='final') assert(!noRelease.test(JSON.stringify(manifest)), 'Final take manifest contains an unapproved label');
   if(mode==='final') assert(original && manifest?.originalAnswer?.sha256===original.sha256 &&
     manifest.originalAnswer.threadId && original.wordCount>=50,'Verify the complete original T3 answer before final render');
+  assert(manifest?.edition===undefined||manifest.edition==='judges','Unknown film edition');
+  if(manifest?.edition==='judges'&&mode==='final')assert(manifest.connectionReview,'Judge edition needs independently reviewed real connection setup evidence');
   if (manifest?.replyReason) assert(manifest.replyReason.length<=68 && !/[\r\n]/.test(manifest.replyReason) &&
     manifest.replySpeech?.trim(), 'A changed reply needs both the exact new speech and its short reason');
   if (manifest?.replySpeech) assert(manifest.replyReason, 'A changed reply needs a matching reason');
@@ -76,7 +78,7 @@ export function compileEdit(mode:FilmProps['mode'], manifest?:TakeManifest,
   const recordedDelivery = new Map<string, Event>();
   let gmailSegmentSent:string|undefined;
   const captionMs = (c:string) => Math.ceil([...c].length/17*1000)+35;
-  const beats:ResolvedBeat[] = (story as readonly StoryBeat[]).map((b) => {
+  const beats:ResolvedBeat[] = storyFor(manifest?.edition).map((b) => {
     const override=manifest?.shots?.[b.id as ShotId];
     const seg=override?.source;
     const ms=override?.ms??b.ms;
@@ -101,6 +103,24 @@ export function compileEdit(mode:FilmProps['mode'], manifest?:TakeManifest,
         beat.readFocus={atMs:3500,untilMs:6100,rect:{x:16,y:96,w:435,h:28}};
       }
       beat.guides=guidesFor(previewEvents[b.id as ShotId]??[],0,ms,true,speakLabel);
+      return beat;
+    }
+    if(b.view==='setup'){
+      if(['setup-connect','setup-ready'].includes(b.id)){
+        const take=seg&&takes[seg.take];
+        assert(take&&take.surface==='connection'&&take.connectionStage===(b.id==='setup-connect'?'form':'inbox')&&
+          seg&&Number.isInteger(seg.fromMs)&&seg.fromMs>=take.videoZeroMs&&!seg.spans,
+          `${b.id}: use the exact captured connection state, not recreated UI`);
+        const still=isStill(take.path);
+        assert(still||seg.fromMs-take.videoZeroMs+ms<=take.durationMs+10,`${b.id}: setup runs beyond its real recording`);
+        beat.capture={path:take.path,width:take.width,height:take.height,type:still?'image':'video',startMs:seg.fromMs-take.videoZeroMs};
+        if(seg.focus){
+          const r=seg.focus;assert([r.x,r.y,r.w,r.h].every(Number.isFinite)&&r.x>=0&&r.y>=0&&r.w>0&&r.h>0&&r.x+r.w<=take.width&&r.y+r.h<=take.height,
+            'Setup focus must remain inside the actual captured state');
+          beat.capture.focus=r;beat.capture.focusAfterMs=seg.focusAfterMs??500;
+        }
+        if(b.id==='setup-connect')assert(caption==='Code entry omitted for privacy. Public example shown.','Connection privacy cut must be explicit');
+      }else assert(!seg,'Setup instruction typography must not pretend to be an account screen');
       return beat;
     }
     if (override?.proof) assert(b.view==='proof'&&['screen','readback'].includes(override.proof.kind),`${b.id}: invalid proof choice`);
@@ -320,15 +340,19 @@ export function compileEdit(mode:FilmProps['mode'], manifest?:TakeManifest,
     if(gmailSegmentSent)assert(manifest?.shots['gmail-after']?.proof?.kind==='readback'&&
       found.get('gmail-sent')?.resultId===gmailSegmentSent&&found.get('gmail-sent')?.mode==='self-sent',
       'Correction-only Gmail footage needs the exact independently verified Sent item from its source');
-    endReceipt='T3 run started and steered · Notion comment posted · Test email sent to myself';
+    if(manifest?.edition==='judges')assert(found.get('run-completed-in-g2')?.text?.includes('reads the manifest inside the finished file')&&
+      found.get('run-completed-in-g2')?.text?.includes('it failed and named both bad addresses'),
+      'Package-check outcome needs the actual completed output, not an inferred success');
+    endReceipt=manifest?.edition==='judges'?'Package check implemented and checked · Notion comment posted · Test email sent to myself':
+      'T3 run started and steered · Notion comment posted · Test email sent to myself';
   }
-  const result:FilmProps={mode,beats,durationMs:startMs,endReceipt,click,...(mode==='final'?{checked:true,voiceDisclosure:requiredDisclosure}:{})};
+  const result:FilmProps={mode,beats,durationMs:startMs,endReceipt,click,...(manifest?.edition?{edition:manifest.edition}:{}),...(mode==='final'?{checked:true,voiceDisclosure:requiredDisclosure}:{})};
   checkLayout(result);
   return result;
 }
 
 export function checkLayout(film:FilmProps) {
-  assert(film.mode==='preview'&&film.opticsQA&&film.durationMs===20000 || film.durationMs<178000 && film.durationMs>=160000,'Film must be 2:40 or longer and strictly under 2:58');
+  assert(film.mode==='preview'&&film.opticsQA&&film.durationMs===20000 || film.durationMs<180000 && film.durationMs>=160000,'Film must be 2:40 or longer and strictly under 3:00');
   if(film.mode==='final'){
     const close=film.beats.find(b=>b.id==='close');
     assert(!film.opticsQA&&film.beats.filter(b=>b.view==='display').every(b=>b.capture?.path.startsWith('live-take/')&&!b.capture.pageStills),

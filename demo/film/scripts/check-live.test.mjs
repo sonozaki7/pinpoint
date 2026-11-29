@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {adaptProofClock, adaptRecorderV1, adaptTimeline} from '../src/pinpoint-live/timeline.ts';
 import {checkLayout, compileEdit, elapsedLabel, guidesFor, toFrame} from '../src/pinpoint-live/edit.ts';
-import {requiredDisclosure,story} from '../src/pinpoint-live/data.ts';
+import {requiredDisclosure,story,storyFor} from '../src/pinpoint-live/data.ts';
 import {parseReadback,publicAnswerBody} from '../src/pinpoint-live/readback.ts';
 import {answerWords,material} from '../src/pinpoint-live/material.ts';
 
@@ -134,10 +134,40 @@ test('rejects editorial labels, overfast captions, overlapped speech and stacked
     [f=>f.manifest.shots['notion-before'].caption='Text '.repeat(30),/17 characters/],
     [f=>f.audio.steer.ms=3800,/overlapping voices/],
     [f=>f.takes.steer.events[0].t=2400,/gesture guides overlap/],
-    [f=>f.manifest.shots['notion-before'].ms=11900,/under 2:58/],
+    [f=>f.manifest.shots['notion-before'].ms=11900,/under 3:00/],
   ]){
     const f=fixture(); alter(f);
     assert.throws(f.edit,re);
+  }
+});
+
+function judgeFixture(){
+  const f=fixture();f.manifest.edition='judges';f.manifest.connectionReview='live-take/connect/review.json';
+  const lengths={'long-plan':4000,hook:9200,read:34000,'change-proof':4000,revision:6800,approve:5600,started:3100,steer:9006,
+    'steer-proof':4300,reply:12800,'reply-proof':4000,'notion-action':10000,'notion-after':4000,'gmail-action':8000,'gmail-after':3400};
+  for(const [id,ms]of Object.entries(lengths))f.manifest.shots[id]={...f.manifest.shots[id],ms};
+  for(const [id,stage]of [['setup-connect','form'],['setup-ready','inbox']]){
+    const t={path:`live-take/${stage}.png`,timeline:`live-take/${stage}.json`,width:576,height:288,surface:'connection',connectionStage:stage,videoZeroMs:0,events:[],durationMs:0};
+    f.takes[stage]=t;f.manifest.takes[stage]=t;f.manifest.shots[id]={source:{take:stage,fromMs:0}};
+  }
+  f.takes.reply.events.find(e=>e.mode==='completed').text='The release check reads the manifest inside the finished file. On the old package, it failed and named both bad addresses.';
+  return f;
+}
+test('judge edit adds only setup/value/result context, keeps real reading/actions, and remains below three minutes',()=>{
+  const f=judgeFixture(),cut=f.edit();
+  assert.equal(cut.edition,'judges');assert.equal(cut.beats.filter(b=>b.view==='setup').length,4);
+  assert.equal(cut.beats.find(b=>b.id==='read').ms,34000);
+  assert.ok(!cut.beats.some(b=>['change-why','reply-why'].includes(b.id)));
+  assert.match(cut.beats.find(b=>b.id==='hook').narration,/T3 work already running on my Mac/);
+  assert.match(cut.endReceipt,/Package check implemented and checked/);
+  assert.ok(cut.durationMs<180000);
+});
+test('judge setup fails closed on missing source review, wrong state or an undisclosed privacy cut',()=>{
+  for(const [patch,re]of [[f=>delete f.manifest.connectionReview,/reviewed real connection/],
+    [f=>f.takes.form.connectionStage='inbox',/exact captured connection state/],
+    [f=>f.manifest.shots['setup-connect'].caption='Connected now.',/privacy cut must be explicit/],
+    [f=>f.takes.reply.events.find(e=>e.mode==='completed').text='All done.',/actual completed output/]]){
+    const f=judgeFixture();patch(f);assert.throws(f.edit,re);
   }
 });
 test('rejects queued steers, mismatched run or thread IDs, and changed quote',()=>{

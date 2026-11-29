@@ -9,7 +9,8 @@ import {bundle} from '@remotion/bundler';
 import {openBrowser, selectComposition, renderMedia, renderStill} from '@remotion/renderer';
 import {compileEdit, isStill, toFrame} from '../src/pinpoint-live/edit.ts';
 import {adaptTimeline} from '../src/pinpoint-live/timeline.ts';
-import {boxes,story} from '../src/pinpoint-live/data.ts';
+import {boxes,story,storyFor} from '../src/pinpoint-live/data.ts';
+import {parseConnectionReview} from '../src/pinpoint-live/connection.ts';
 import {fixtureProof,parseReadback,publicAnswerBody} from '../src/pinpoint-live/readback.ts';
 import {answerWords,approximateWordCount,material} from '../src/pinpoint-live/material.ts';
 
@@ -19,6 +20,8 @@ const pub=join(film,'public');
 const audioDir=join(pub,'live-audio');
 const entry=join(film,'src/pinpoint-live/index.tsx');
 const mode=process.argv[2]??'preview';
+const stem=process.env.PINPOINT_FILM_STEM??'pinpoint-live';
+if(!/^pinpoint-[a-z0-9-]+$/.test(stem))throw new Error('Invalid film output stem');
 const json=file=>JSON.parse(readFileSync(file,'utf8'));
 const run=(cmd,args,opts)=>execFileSync(cmd,args,{encoding:'utf8',maxBuffer:64*1024*1024,...opts});
 const ff=(args)=>run('ffmpeg',['-hide_banner','-nostdin','-v','error','-y',...args]);
@@ -54,6 +57,8 @@ function sourceTakes(manifest){
     manifest.review?.releaseCode===true && manifest.review?.privacyAndClaimsReviewed===true,
     'Final render requires the real take manifest and a signed-off privacy, evidence and release-code review');
   verify(!unsafe.test(JSON.stringify(manifest)),'Remove email addresses, IPs and secrets from the film manifest');
+  const connection=manifest.edition==='judges'?parseConnectionReview(json(reviewedFile(manifest.connectionReview,manifest))):undefined;
+  const connectionStaged=connection?json(reviewedFile(manifest.connectionReview,manifest)).staged:undefined;
   const used=new Set();
   for(const s of Object.values(manifest.shots)){
     if(s.source?.take)used.add(s.source.take);
@@ -67,6 +72,9 @@ function sourceTakes(manifest){
     verify(/^[A-Za-z0-9_-]+$/.test(id) && Number.isInteger(take.videoZeroMs) && take.videoZeroMs>=0,
       'Take IDs and videoZeroMs must be valid');
     const p=reviewedFile(take.path,manifest);
+    if(take.surface==='connection')verify(connection&&Array.isArray(connectionStaged)&&connectionStaged.some(s=>
+      s.stage===take.connectionStage&&s.path===take.path&&s.sha256===digest(p)),
+      'Connection capture does not match its reviewed actual state');
     verify(/\.(mp4|png|jpe?g)$/i.test(p),'A take must be an MP4 or a proof still');
     const timeline=reviewedFile(take.timeline,manifest);
     if(take.reviewedPrefix){
@@ -182,22 +190,24 @@ function readbacksOf(manifest,original){
 }
 
 function audio(final,original,manifest){
-  mkdirSync(audioDir,{recursive:true,mode:0o700});
-  const lines=story.filter(b=>b.narration).map(b=>({id:b.id,
+  const currentAudioDir=manifest?.edition==='judges'?join(audioDir,'judges'):audioDir;
+  const audioRel=manifest?.edition==='judges'?'live-audio/judges':'live-audio';
+  mkdirSync(currentAudioDir,{recursive:true,mode:0o700});
+  const lines=storyFor(manifest?.edition).filter(b=>b.narration).map(b=>({id:b.id,
     text:b.id==='reply-why'&&manifest?.replyReason?manifest.replyReason:
       b.id==='long-plan'&&!original?'My agent wrote a long plan for our release.':
       b.narration.replace('{words}',String(approximateWordCount(original?.wordCount??0))),
-    out:join(audioDir,`${b.id}.wav`)}));
+    out:join(currentAudioDir,`${b.id}.wav`)}));
   const job={model:join(film,'.models/kokoro-v1.0.onnx'),voices:join(film,'.models/voices-v1.0.bin'),voice:'af_heart',
-    speed:.99,lang:'en-us',result:join(audioDir,'narrator-lengths.json'),lines};
-  const jobPath=join(audioDir,'narrator-job.json'), serialized=JSON.stringify(job,null,2);
+    speed:.99,lang:'en-us',result:join(currentAudioDir,'narrator-lengths.json'),lines};
+  const jobPath=join(currentAudioDir,'narrator-job.json'), serialized=JSON.stringify(job,null,2);
   if(!existsSync(jobPath)||readFileSync(jobPath,'utf8')!==serialized||!existsSync(job.result)||!lines.every(l=>existsSync(l.out))){
     writeFileSync(jobPath,serialized,{mode:0o600});
     run(join(film,'.venv/bin/python'),[join(film,'scripts/kokoro_tts.py'),jobPath],{stdio:['ignore','inherit','inherit']});
   }
   const click='live-audio/ring.wav', clickPath=join(pub,click);
   if(!existsSync(clickPath))ff(['-f','lavfi','-i','sine=f=760:d=0.055:r=48000','-af','afade=t=out:st=0.006:d=0.049',clickPath]);
-  return {narrator:Object.fromEntries(lines.map(l=>[l.id,{src:`live-audio/${l.id}.wav`,atMs:final&&l.id==='close'?3550:350,ms:duration(l.out)}])),click};
+  return {narrator:Object.fromEntries(lines.map(l=>[l.id,{src:`${audioRel}/${l.id}.wav`,atMs:final&&l.id==='close'?3550:350,ms:duration(l.out)}])),click};
 }
 
 function measuredMaster(source,dest){
@@ -233,12 +243,15 @@ function finalRenderEvidence(props,takes,original,manifest,manifestFile,movie){
   })).sort((a,b)=>a.startMs-b.startMs);
   for(const [i,c]of captions.entries())verify(c.startMs>=0&&c.endMs<=props.durationMs&&
     (!i||c.startMs>=captions[i-1].endMs),'Final caption clocks overlap or overrun');
-  writeFileSync(join(out,'pinpoint-live-render-evidence.json'),JSON.stringify({
+  writeFileSync(join(out,`${stem}-render-evidence.json`),JSON.stringify({
     createdAt:new Date().toISOString(),mode:'final',durationMs:props.durationMs,
     frames:toFrame(props.durationMs),movieSha256:digest(movie),manifestSha256:digest(manifestFile),
     nativeCaptureReview:manifest.review,originalAnswer:manifest.originalAnswer,
     claims:manifest.claims,voiceDisclosure:props.voiceDisclosure,captions,
-    sourceBoundary:'Official Even Hub simulator using the production app and real provider actions. Voice is prepared clips through a test microphone with real speech-to-text. Not physical G2/R1 footage.',
+    connectionReview:manifest.connectionReview,
+    sourceBoundary:manifest.edition==='judges'?
+      'Main workflow: official Even Hub simulator, recorded production 1.2.0/release 09e3ce8, real provider actions. Connection-only setup: reviewed 1.2.1 captured states and read-only status; code entry omitted for privacy. Voice: prepared clips through a test microphone with real speech-to-text. Not physical G2/R1 footage.':
+      'Official Even Hub simulator using the production app and real provider actions. Voice is prepared clips through a test microphone with real speech-to-text. Not physical G2/R1 footage.',
   },null,2)+'\n',{mode:0o600});
 }
 const fullStills=[['hook','hook',1.7],['read','read',16.6],['change','change',3.4],['steer','steer',5.3],
@@ -261,7 +274,7 @@ const at=(beat,s,mode='preview')=>{
 };
 const timestamp=s=>`${String(Math.floor(s/60)).padStart(2,'0')}:${String(Math.floor(s%60)).padStart(2,'0')}`;
 async function gallery(browser,serveUrl,composition,props,temp){
-  const dir=join(out,props.mode==='final'?'pinpoint-live-final-stills':'pinpoint-live-stills');
+  const dir=join(out,props.mode==='final'?`${stem}-final-stills`:`${stem}-stills`);
   mkdirSync(dir,{recursive:true});
   const by=Object.fromEntries(props.beats.map(b=>[b.id,b]));
   const common={composition,serveUrl,inputProps:props,puppeteerInstance:browser,imageFormat:'png'};
@@ -269,15 +282,18 @@ async function gallery(browser,serveUrl,composition,props,temp){
     const file=join(dir,`${name}.png`);
     await renderStill({...common,frame:at(by[id],time,props.mode),output:file});
   }
+  if(props.edition==='judges')for(const id of ['setup-access','setup-desk','setup-connect','setup-ready','reply']){
+    await renderStill({...common,frame:toFrame(by[id].startMs+Math.min(2200,by[id].ms-100)),output:join(dir,id+'.png')});
+  }
   const items=props.beats.map(b=>[b.id,b.id,b.id==='change'?3.4:b.id==='approve'?5.7:b.id==='steer'?5.3:2.2]).concat(sheetExtra)
-    .map(([label,id,s])=>({label,frame:at(by[id],s,props.mode)})).sort((a,b)=>a.frame-b.frame);
+    .map(([label,id,s])=>({label,frame:label==='change / speak'?toFrame(by[id].startMs+(by[id].voices.find(v=>!v.src.startsWith('live-audio/'))?.atMs??s*1000)+200):at(by[id],s,props.mode)})).sort((a,b)=>a.frame-b.frame);
   for(const [i,t] of items.entries()){
     const raw=join(temp,'tile-raw.png'), tile=join(temp,`tile-${String(i).padStart(2,'0')}.png`);
     await renderStill({...common,frame:t.frame,output:raw,scale:.2});
     const label=`${timestamp(t.frame/30)}  ${t.label}`.replace(':','\\:');
     ff(['-i',raw,'-vf',`pad=384:252:0:0:0x0e1c15,drawtext=fontfile='${font}':text='${label}':x=12:y=225:fontsize=17:fontcolor=white`,'-frames:v','1',tile]);
   }
-  ff(['-framerate','1','-i',join(temp,'tile-%02d.png'),'-vf','tile=4x6:padding=6:margin=6:color=0x0a120e','-frames:v','1',join(out,props.mode==='final'?'pinpoint-live-final-contact.png':'pinpoint-live-contact.png')]);
+  ff(['-framerate','1','-i',join(temp,'tile-%02d.png'),'-vf',`tile=4x${Math.ceil(items.length/4)}:padding=6:margin=6:color=0x0a120e`,'-frames:v','1',join(out,props.mode==='final'?`${stem}-final-contact.png`:`${stem}-contact.png`)]);
   for(const [name,width] of [['read',390],['change',390],['steer',390],['read',844]]){
     const phone=join(dir,`phone-${name}-${width}.png`);
     ff(['-i',join(dir,`${name}.png`),'-vf',`scale=${width}:-1:flags=lanczos`,'-frames:v','1',phone]);
@@ -399,9 +415,10 @@ async function benchmark(common, props, temp){
 }
 
 async function main(){
-  verify(['preview','gallery','final-gallery','final-details','final','check','benchmark','optics'].includes(mode),'usage: node scripts/render-live.mjs preview|gallery|final-gallery|final-details|final|check|benchmark|optics [manifest]');
-  const final=['final','final-gallery','final-details','check'].includes(mode);
+  verify(['preview','gallery','final-gallery','final-details','judge-details','final-draft','final','check','audio','benchmark','optics'].includes(mode),'usage: node scripts/render-live.mjs preview|gallery|final-gallery|final-details|judge-details|final-draft|final|check|audio|benchmark|optics [manifest]');
+  const final=['final','final-gallery','final-details','judge-details','final-draft','check'].includes(mode);
   const manifestFile=resolve(process.argv[3]??join(film,'live-take.json'));
+  if(mode==='audio'){verify(existsSync(manifestFile),'Missing narration manifest');audio(true,originalAnswer(),json(manifestFile));return;}
   if(final)verify(existsSync(manifestFile),'Final render blocked: missing reviewed live-take.json');
   const manifest=final?json(manifestFile):undefined;
   if(manifest?.claims){
@@ -429,8 +446,17 @@ async function main(){
       await gallery(browser,serveUrl,composition,props,temp);
       if(mode==='gallery')await proofDesignGallery(browser,serveUrl,props,original);
     }
+    else if(mode==='judge-details'){
+      verify(props.edition==='judges','Judge details require the reviewed judge edition');
+      const dir=join(out,`${stem}-final-stills`);mkdirSync(dir,{recursive:true});
+      for(const id of ['hook','setup-access','setup-desk','setup-connect','setup-ready','reply','close']){
+        const b=props.beats.find(b=>b.id===id);
+        await renderStill({composition,serveUrl,inputProps:props,puppeteerInstance:browser,imageFormat:'png',
+          frame:toFrame(b.startMs+(id==='close'?1200:Math.min(2200,b.ms-100))),output:join(dir,id+'.png')});
+      }
+    }
     else if(mode==='final-details'){
-      const dir=join(out,'pinpoint-live-final-stills');mkdirSync(dir,{recursive:true});
+      const dir=join(out,`${stem}-final-stills`);mkdirSync(dir,{recursive:true});
       const gmail=props.beats.find(b=>b.id==='gmail-action');
       const voice=gmail.voices.find(v=>!v.src.startsWith('live-audio/'));
       verify(voice,'Missing actual Gmail voice for disclosure still');
@@ -442,13 +468,14 @@ async function main(){
     else{
       const raw=join(temp,'picture.mp4');
       let last=-1;
-      await renderMedia({...common,outputLocation:raw,concurrency:workerCount(),scale:final?1:.5,crf:final?17:23,
+      await renderMedia({...common,outputLocation:raw,concurrency:workerCount(),scale:mode==='final'?1:.5,crf:mode==='final'?17:23,
+        ...(mode==='final-draft'&&props.edition==='judges'?{frameRange:[0,toFrame(props.beats.find(b=>b.id==='read').startMs)-1]}:{}),
         onProgress:({progress})=>{const slot=Math.floor(progress*10);if(slot!==last){last=slot;console.log(`Render ${slot*10}%`);}}});
-      const dest=join(out,final?'pinpoint-live.mp4':'pinpoint-live-preview.mp4');
+      const dest=join(out,mode==='final-draft'?`${stem}-draft.mp4`:final?`${stem}.mp4`:`${stem}-preview.mp4`);
       const mixed=join(temp,'mixed.mp4');
       measuredMaster(raw,mixed);
       renameSync(mixed,dest);
-      if(final)finalRenderEvidence(props,takes,original,manifest,manifestFile,dest);
+      if(mode==='final')finalRenderEvidence(props,takes,original,manifest,manifestFile,dest);
       console.log(dest);
     }
   }finally{

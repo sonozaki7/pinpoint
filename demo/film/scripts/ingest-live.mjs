@@ -10,6 +10,7 @@ import {parseReadback,publicAnswerBody} from '../src/pinpoint-live/readback.ts';
 import {reviewedProductionPrefix} from '../src/pinpoint-live/prefix.ts';
 import {nativeDisplayOnBlack} from './native-display.mjs';
 import {reviewedGmailSegment} from '../src/pinpoint-live/segment.ts';
+import {parseConnectionReview} from '../src/pinpoint-live/connection.ts';
 
 const film=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const pub=join(film,'public');
@@ -210,10 +211,45 @@ function ingestReadback(){
   }
 }
 
+function ingestConnection(){
+  const [,,,dir,id,confirmed]=process.argv;
+  check(dir&&id&&/^[A-Za-z0-9_-]+$/.test(id)&&confirmed==='--reviewed-connection',
+    'usage: node scripts/ingest-live.mjs connection <directory> <slug> --reviewed-connection');
+  const source=realpathSync(dir),review=parseConnectionReview(JSON.parse(readFileSync(file(source,'connection-review.json'),'utf8')));
+  const inboxCrop=process.argv[6]==='--inbox-crop'?process.argv[7]?.split(',').map(Number):undefined;
+  check(!inboxCrop||inboxCrop.length===4&&inboxCrop.every(Number.isInteger),'Invalid literal inbox viewport crop');
+  check(hash(file(source,'status.json'))===review.statusReceiptSha256,'Connection status receipt bytes changed after review');
+  const target=join(pub,'live-take',id);check(!existsSync(target),'Connection slug already exists; keep the earlier reviewed assets intact');
+  mkdirSync(dirname(target),{recursive:true,mode:0o700});const temp=mkdtempSync(join(dirname(target),'.build-'));
+  const rel=`live-take/${id}`,takes={},sha256={};
+  try{
+    for(const media of review.media){
+      const raw=file(source,media.file);check(hash(raw)===media.sha256,'Connection source image bytes changed after review');
+      const name=media.stage+'.png',dest=join(temp,name);
+      const crop=media.stage==='inbox'?inboxCrop:undefined;
+      if(crop)check(crop[0]>=0&&crop[1]>=0&&crop[2]>0&&crop[3]>0&&crop[0]+crop[2]<=media.width&&crop[1]+crop[3]<=media.height,'Inbox crop exceeds the genuine original viewport');
+      if(media.stage==='inbox')execFileSync('ffmpeg',['-v','error','-i',raw,'-vf',nativeDisplayOnBlack+(crop?`,crop=${crop[2]}:${crop[3]}:${crop[0]}:${crop[1]}`:''),'-frames:v','1',dest],{stdio:'pipe'});
+      else copyFileSync(raw,dest);
+      const size=execFileSync('ffprobe',['-v','error','-show_entries','stream=width,height','-of','csv=p=0',dest],{encoding:'utf8'}).trim().split(',').map(Number);
+      check(size[0]===(crop?.[2]??media.width)&&size[1]===(crop?.[3]??media.height),'Connection image dimensions changed');
+      const timeline=media.stage+'.json';writeFileSync(join(temp,timeline),JSON.stringify({clock:'ms',events:[{t:0,kind:'result',screen:media.stage,label:'Captured '+media.stage+' state'}]})+'\n');
+      takes[media.stage]={path:`${rel}/${name}`,timeline:`${rel}/${timeline}`,width:size[0],height:size[1],videoZeroMs:0,
+        startedAtUnixMs:media.observedAtUnixMs,surface:'connection',connectionStage:media.stage};
+      sha256[`${rel}/${name}`]=hash(dest);sha256[`${rel}/${timeline}`]=hash(join(temp,timeline));
+    }
+    const publicReview={...review,staged:Object.entries(takes).map(([stage,take])=>({stage,path:take.path,sha256:sha256[take.path],
+      ...(stage==='inbox'?{blackComposite:true,...(inboxCrop?{literalViewportCrop:inboxCrop}:{})}:{})}))};
+    check(!unsafe.test(JSON.stringify(publicReview)),'Private text in connection review; never stage it');
+    const r=`${rel}/connection-review.json`;writeFileSync(join(temp,'connection-review.json'),JSON.stringify(publicReview,null,2)+'\n');sha256[r]=hash(join(temp,'connection-review.json'));
+    renameSync(temp,target);console.log(JSON.stringify({takes,connectionReview:r,sha256},null,2));
+  }finally{if(existsSync(temp))rmSync(temp,{recursive:true,force:true});}
+}
+
 try{
   if(process.argv[2]==='prefix')ingest(true);
   else if(process.argv[2]==='segment')ingest(false,true);
   else if(process.argv[2]==='proof')ingestProof();
   else if(process.argv[2]==='readback')ingestReadback();
+  else if(process.argv[2]==='connection')ingestConnection();
   else ingest();
 }catch(e){console.error(e.message);process.exitCode=1;}

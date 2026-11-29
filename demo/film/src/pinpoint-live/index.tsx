@@ -1,6 +1,6 @@
 import React from 'react';
 import {Composition, registerRoot} from 'remotion';
-import {fps, requiredDisclosure, type FilmProps} from './data.ts';
+import {fps, requiredDisclosure, storyFor, type FilmProps} from './data.ts';
 import {checkLayout, compileEdit, toFrame} from './edit.ts';
 import {PinpointLive} from './Film.tsx';
 
@@ -16,7 +16,8 @@ function Root(){
       }}/>
     <Composition id="PinpointLive" component={PinpointLive} width={1920} height={1080} fps={fps}
       durationInFrames={toFrame(blocked.durationMs)} defaultProps={blocked} calculateMetadata={({props})=>{
-        if (props.mode!=='final'||!props.checked||!props.endReceipt||props.voiceDisclosure!==requiredDisclosure||props.beats.length!==preview.beats.length||
+        if (props.mode!=='final'||!props.checked||!props.endReceipt||props.voiceDisclosure!==requiredDisclosure||
+          props.beats.map(b=>b.id).join(',')!==storyFor(props.edition).map(b=>b.id).join(',')||
           /\b(placeholder|samples?|not live|simulated actions?)\b/i.test(JSON.stringify(props))) {
           throw new Error('Final render blocked: run scripts/render-live.mjs final with reviewed evidence.');
         }

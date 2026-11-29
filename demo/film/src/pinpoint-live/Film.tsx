@@ -239,19 +239,30 @@ function Title({beat,receipt}:{beat:ResolvedBeat;receipt?:string}){
   </div>;
 }
 
+function Setup({beat,frame}:{beat:ResolvedBeat;frame:number}){
+  if(beat.capture)return <Proof beat={beat} frame={frame} preview={false}/>;
+  return <>
+    <Title beat={beat}/>
+    {beat.setupCommand&&<div style={{position:'absolute',left:106,top:638,...mono,fontSize:53,color:mint,letterSpacing:0,whiteSpace:'pre-line',lineHeight:1.25}}>{beat.setupCommand}</div>}
+    {beat.setupText&&<div style={{position:'absolute',left:106,top:648,width:1550,fontSize:43,color:chalk,fontWeight:550}}>{beat.setupText}</div>}
+  </>;
+}
+
 function Shot({beat,film}:{beat:ResolvedBeat;film:FilmProps}){
   const frame=useCurrentFrame();
   const preview=film.mode==='preview';
   const before=film.opticsQA?.look==='before';
-  const display=beat.view==='display', proof=beat.view==='proof', read=beat.id==='read';
+  const display=beat.view==='display', proof=beat.view==='proof',setup=beat.view==='setup', read=beat.id==='read';
   const wait=beat.waits.find(w=>frame>=toFrame(w.atMs)&&frame<toFrame(w.atMs+w.ms));
   return <AbsoluteFill style={{...type,background:dark,isolation:'isolate'}}>
     {!proof&&<Ground beat={beat} before={before}/>}
     {beat.capture&&display&&<Hud beat={beat} frame={frame} before={before} hideHud={film.opticsQA?.hideHud} preview={preview} suppressAuto={read&&!!wait}/>}
     {proof&&<Proof beat={beat} frame={frame} preview={preview}/>}
-    {!proof&&!display&&<Title beat={beat} receipt={film.endReceipt}/>}
+    {setup&&<Setup beat={beat} frame={frame}/>}
+    {!proof&&!display&&!setup&&<Title beat={beat} receipt={film.endReceipt}/>}
     <div style={{...rect(read?(before?{x:96,y:48,w:1728,h:70}:boxes.readHead):boxes.head),...row,justifyContent:'space-between',fontSize:34,fontWeight:650,textShadow:'0 2px 10px #101a13'}}>
       <div style={row}>
+        {setup&&<span style={{color:mint}}>{beat.capture?'Captured connection state':'Setup instructions'} · {beat.setupStep} / 3</span>}
         {beat.service&&<span style={row} dangerouslySetInnerHTML={{__html:appTileSvg(beat.service,42)}}/>}
         {proof&&beat.service&&beat.readback&&
           (beat.readback.fullAnswer?`Codex's answer · read from T3 Code`:`Read back from ${APP_NAME[beat.service]} · ${beat.readback.time}`)}
