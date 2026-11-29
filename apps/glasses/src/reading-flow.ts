@@ -1,3 +1,4 @@
+import { sentenceFeedback } from "./sentence-feedback";
 import type { State } from "./model";
 import { sameSource, versionOf } from "./versions";
 import { createReader, readerDwellMs, readerMove, readerPage, readerPause, readerPlay, readerTick, readerToggle, type ReaderLine, type ReaderRange, type ReaderState } from "./reader";
@@ -28,6 +29,8 @@ export interface ReadingView {
   outlineUntil: number | null;
   controlsUntil: number | null;
   selected: Sentence | null;
+  /** Independent page within a completed note/edit; never a source offset. */
+  feedbackPage?: number;
   /** Return to the same projected page after viewing raw text or code. */
   projection?: ReaderState;
 }
@@ -251,13 +254,16 @@ export function beginPicking(state: State): State {
   if (!state.reading) return state;
   const selected = sentenceOnPage(state);
   return selected
-    ? { ...state, screen: "sentence", reading: { ...state.reading, reader: readerPause(state.reading.reader), selected }, flash: null }
+    ? { ...state, screen: "sentence", reading: { ...state.reading, reader: readerPause(state.reading.reader), selected, feedbackPage: 0 }, flash: null }
     : pauseReading(state);
 }
 
 export function moveSentence(state: State, delta: number): State {
   const view = state.reading;
   if (!view?.selected || state.recordingStartedAt !== null || state.transcribing || state.pendingEdit) return state;
+  const feedback = sentenceFeedback(state);
+  if (feedback && feedback.pages.length > 1) return { ...state, reading: { ...view,
+    feedbackPage: Math.max(0, Math.min(feedback.pages.length - 1, feedback.index + delta)) } };
   const all = sentencesForReading(state);
   const current = all.findIndex(sentence => sentence.start === view.selected?.start && sentence.end === view.selected?.end);
   if (current < 0) return state;
@@ -267,7 +273,7 @@ export function moveSentence(state: State, delta: number): State {
   const reader = view.reader;
   const pageIndex = reader.document.pages.findIndex(page => page.lines.some(line => lineSelected(line, selected)));
   return {
-    ...state, reading: { ...showPage(view, { ...reader, pageIndex: pageIndex < 0 ? reader.pageIndex : pageIndex }), selected }, flash: null,
+    ...state, reading: { ...showPage(view, { ...reader, pageIndex: pageIndex < 0 ? reader.pageIndex : pageIndex }), selected, feedbackPage: 0 }, flash: null,
   };
 }
 

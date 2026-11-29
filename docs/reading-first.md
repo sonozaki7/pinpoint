@@ -122,3 +122,7 @@ words and asks the person to check the destination. Reloading or reopening
 does not offer another send of the same review. There is no automatic replay.
 Completed speech can finish transcribing while the app is hidden; coming
 back never restarts a send countdown.
+
+## Check the complete correction
+
+After dictation, saved feedback has its own stationary reading card instead of being appended under a full source page. In Gmail, the complete **Now** replacement comes first, then your full transcript and the original quote. Long feedback uses more pages at the same font size; **Swipe Page** moves through them. **Double Read** returns to the same original source page. **Tap Talk** records a replacement note on that same sentence. A fresh edit starts at its first page, and save errors remain visible.

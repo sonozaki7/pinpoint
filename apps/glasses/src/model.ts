@@ -1032,7 +1032,7 @@ export function applySentenceVoice(state: State, text: string, now: number): Sta
   }
   if (!selected.exactPoint && !validSentenceNote(deck, note)) return setFlash(next, "Source changed. Read it again.", now);
   const point = deck.points.find(p => p.id === note.pointId);
-  return remember({ ...next, flash: null, editResult: null, notes: [...state.notes.filter(item => item.pointId !== note.pointId), note],
+  return remember({ ...next, reading: next.reading ? { ...next.reading, feedbackPage: 0 } : null, flash: null, editResult: null, notes: [...state.notes.filter(item => item.pointId !== note.pointId), note],
     pendingEdit: state.reviewApp === "gmail" && (versionOf(deck) || state.legacyReview !== false) && (point?.kind === "draft" || !selected.exactPoint)
       ? { threadId: deck.threadId, pointId: note.pointId, text,
           anchor: { quote: note.quote, sourceMessageId: deck.sourceMessageId, sourceVersion: versionOf(deck) } }
@@ -1190,6 +1190,7 @@ export function applyEdit(state: State, result: EditResult): State {
   return remember({
     ...state,
     notes,
+    reading: state.reading ? { ...state.reading, feedbackPage: 0 } : null,
     pendingEdit: null,
     editResult: notice,
   });

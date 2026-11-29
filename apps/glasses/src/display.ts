@@ -1,3 +1,4 @@
+import { sentenceFeedback } from "./sentence-feedback";
 import { pendingNotice } from "./pending-review";
 import { gmailRecipientLines } from "./review-confirmation";
 import { SEND_TEXT, unconfirmedNotice } from "./send-errors";
@@ -875,6 +876,16 @@ function threadPage(state: State, now: number): PageModel {
       ? sentencesForReading(state).filter(sentence => page.lines.some(line => lineSelected(line, sentence)))
         .map(sentence => noteFor(state, sentence.pointId)).find(Boolean)
       : undefined;
+  const feedback = sentenceFeedback(state);
+  if (feedback) {
+    const refresh = state.staleReview || state.editResult?.error === SEND_TEXT.draft;
+    return complete({ progressOnly: true,
+      subtitle: `${feedback.title} · ${feedback.index + 1}/${feedback.pages.length}`,
+      body: feedback.pages[feedback.index]!.map(text => ({ text, brightness: 3 })), menu,
+    }, [cue("tap", refresh ? "refresh" : "talk"),
+      cue("swipe", feedback.pages.length > 1 ? "page" : "sentence"), cue("double", "resume"),
+      ...(menu.length ? [cue("hold", "menu")] : [])]);
+  }
   const lines = (page?.lines ?? []).map(line => {
     const selected = picking && lineSelected(line, view.selected);
     const text = selected && line.parts
@@ -891,9 +902,6 @@ function threadPage(state: State, now: number): PageModel {
     const shown = spoken ? `You said: ${spoken}` : "";
     lines.push({ ...notice(marker ?? flash ?? (shown || unconfirmed || "")), selected: false });
   }
-  // On applied Gmail edits show the actual replacement, not only “Draft updated.”
-  if (picking && note?.after !== undefined) lines.push({ ...notice(`Now: ${note.after || "line removed"}`), selected: false });
-  if (picking && note && pendingNotice(state.pendingReview)) lines.push({ ...notice(pendingNotice(state.pendingReview)!), selected: false });
   let cues: Cue[];
   if (picking) {
     cues = (state.staleReview || edited?.error === SEND_TEXT.draft) ? [cue("tap", "refresh"), cue("double", "resume")] : monitorCues(state, monitoring);
@@ -908,7 +916,7 @@ function threadPage(state: State, now: number): PageModel {
     : page?.section ? asciiTruncate(page.section, 24, 270) : view.full ? "Original output" : "Quoted excerpts";
   const progress = `Page ${view.reader.pageIndex + 1}/${view.reader.document.pages.length}`;
   const immersive = state.screen === "reader" && view.reader.playing && view.controlsUntil !== null && now >= view.controlsUntil;
-  const mode = immersive ? "" : picking ? edited && !edited.error ? "Draft updated" : "Pick" : raw ? "" : view.reader.playing ? "Auto" : "Paused";
+  const mode = immersive ? "" : picking ? monitoring ? (state.recordingStartedAt !== null ? "Recording" : "Working...") : edited && !edited.error ? "Draft updated" : "Pick" : raw ? "" : view.reader.playing ? "Auto" : "Paused";
   const qualifier = page?.section && !view.full && !raw ? "Excerpts · " : "";
   return complete({ progressOnly: true, subtitle: edited?.error ?? `${qualifier}${section} · ${progress}${mode ? " · " + mode : ""}`, body: lines, menu }, immersive ? [] : cues);
 }
