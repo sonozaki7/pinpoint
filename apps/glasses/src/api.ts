@@ -20,6 +20,7 @@ import {
 } from "../../../shared/contract";
 import { getDeskToken, getDeviceId } from "./device";
 import { DEFAULT_PERSONA, type SamplePersona } from "./model";
+import packageInfo from "../package.json";
 
 export type BeforeDispatch = () => boolean;
 type Options = RequestInit & { beforeDispatch?: BeforeDispatch };
@@ -61,8 +62,8 @@ export interface PinpointApi {
 }
 
 export const LOCAL_SERVER = "http://127.0.0.1:8787";
-/** Keep in sync with app.json and package.json. */
-export const APP_VERSION = "1.2.0";
+/** The phone label follows this app's release metadata, not a second copy. */
+export const APP_VERSION = packageInfo.version;
 
 const env = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env ?? {};
 export const DEVICE_BUILD = env.MODE === "evenhub";
