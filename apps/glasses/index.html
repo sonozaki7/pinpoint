@@ -11,25 +11,29 @@
   </head>
   <body>
     <main class="shell">
-      <header class="hero">
-        <p class="eyebrow"><span class="mark" aria-hidden="true"></span> PINPOINT · EVEN G2</p>
-        <h1>Pinpoint</h1>
-        <p class="lede">Review what your AI agent did, point by point, without opening your laptop.</p>
+      <header class="top">
+        <p class="brand"><span class="mark" aria-hidden="true"></span> Pinpoint</p>
+        <p class="conn" id="conn" role="status">
+          <span class="dot" id="status-dot" data-state="connecting" aria-hidden="true"></span>
+          <span id="conn-icon" class="conn-icon" aria-hidden="true"></span>
+        </p>
       </header>
+      <p class="lede">The attention layer for your AI agents, on Even G2.</p>
 
       <section class="card status-card" aria-labelledby="status-title">
-        <div class="status-row">
-          <span class="dot" id="status-dot" data-state="connecting" aria-hidden="true"></span>
-          <div class="status-copy">
-            <h2 id="status-title">Connection</h2>
-            <p class="status-text" id="phone-status" role="status">Connecting to Pinpoint Cloud...</p>
-            <p class="muted" id="phone-server">Server version unknown</p>
-          </div>
-        </div>
+        <h2 class="sr-only" id="status-title">Connection</h2>
+        <p class="status-text" id="phone-status" role="status">Connecting to Pinpoint Cloud...</p>
+        <p class="muted" id="phone-server">Server version unknown</p>
+        <ul class="sources" id="sources" aria-label="Where your work comes from"></ul>
+      </section>
+
+      <section class="card projects-card" id="projects-card" aria-labelledby="projects-title" hidden>
+        <h2 class="sr-only" id="projects-title">Projects that need you</h2>
+        <ul class="projects" id="projects"></ul>
       </section>
 
       <section class="card desk-card" id="desk-section" aria-labelledby="desk-title">
-        <h2 id="desk-title">Connect your computer</h2>
+        <h2 class="card-title" id="desk-title"><span class="ico" data-icon="desk" aria-hidden="true"></span> Connect your computer</h2>
         <p class="hint">
           Run <code>npm run desk</code> on your computer, then type the code it shows.
         </p>
@@ -57,32 +61,52 @@
       </section>
 
       <section class="card" aria-labelledby="how-title">
-        <h2 id="how-title">How to use</h2>
+        <h2 class="sr-only" id="how-title">How to use</h2>
         <ul class="gestures">
-          <li><span class="gesture">Scroll</span> to move between threads and points.</li>
-          <li><span class="gesture">Tap</span> to open a thread, talk about a point, or choose an answer.</li>
-          <li><span class="gesture">Double-tap</span> to go back, send a review, or exit from the inbox.</li>
-          <li><span class="gesture">Hold</span> to open the menu to refresh, reset the sample, or read on your phone.</li>
+          <li data-gesture="swipe" title="Scroll the ring to move between threads and points.">
+            <span class="ico" data-icon="swipe" aria-hidden="true"></span>
+            <span class="gesture">Scroll</span>
+            <span class="does">Move</span>
+          </li>
+          <li data-gesture="tap" title="Tap to open a thread, talk about a point, or choose an answer.">
+            <span class="ico" data-icon="tap" aria-hidden="true"></span>
+            <span class="gesture">Tap</span>
+            <span class="does">Open · Talk · Answer</span>
+          </li>
+          <li data-gesture="double" title="Double-tap to go back, or exit from the inbox.">
+            <span class="ico" data-icon="double" aria-hidden="true"></span>
+            <span class="gesture">Double-tap</span>
+            <span class="does">Back</span>
+          </li>
+          <li data-gesture="hold" title="Hold to open the menu: ask, new task, refresh, and more.">
+            <span class="ico" data-icon="hold" aria-hidden="true"></span>
+            <span class="gesture">Hold</span>
+            <span class="does">Menu</span>
+          </li>
         </ul>
       </section>
 
       <section class="card" aria-labelledby="actions-title">
-        <h2 id="actions-title">Workspace</h2>
+        <h2 class="sr-only" id="actions-title">Workspace</h2>
         <div class="actions">
-          <button type="button" id="btn-reset-sample" class="primary" disabled>Reset sample workspace</button>
-          <button type="button" id="btn-retry">Retry connection</button>
+          <button type="button" id="btn-reset-sample" class="primary" disabled><span class="ico" data-icon="reset" aria-hidden="true"></span><span id="reset-label">Reset sample workspace</span></button>
+          <button type="button" id="btn-retry"><span class="ico" data-icon="retry" aria-hidden="true"></span>Retry connection</button>
+          <button type="button" id="btn-icons" hidden aria-pressed="true"><span class="ico" data-icon="eye" aria-hidden="true"></span><span id="icons-label">Words only</span></button>
         </div>
         <p class="hint" id="reset-note">Reset is available in the sample workspace.</p>
       </section>
 
       <section class="card privacy" aria-labelledby="privacy-title">
-        <h2 id="privacy-title">Privacy</h2>
-        <p>
-          Pinpoint sends your review notes and short voice clips to the Pinpoint server so your agent
-          can act on them. Voice is transcribed, then discarded. A paired computer's requests are
-          relayed through Pinpoint Cloud without being stored. The sample workspace is private to this
-          device and deleted after 7 days without use.
-        </p>
+        <h2 class="card-title" id="privacy-title"><span class="ico" data-icon="lock" aria-hidden="true"></span> Voice is transcribed, then discarded.</h2>
+        <details>
+          <summary>Privacy details</summary>
+          <p>
+            Pinpoint sends your review notes and short voice clips to the Pinpoint server so your agent
+            can act on them. Voice is transcribed, then discarded. A paired computer's requests are
+            relayed through Pinpoint Cloud without being stored. The sample workspace is private to this
+            device and deleted after 7 days without use.
+          </p>
+        </details>
       </section>
 
       <details class="dev" id="developer-controls">
@@ -102,18 +126,20 @@
           </div>
 
           <div class="controls" role="group" aria-label="Preview controls">
-            <button type="button" id="btn-up">Swipe up</button>
-            <button type="button" id="btn-down">Swipe down</button>
-            <button type="button" id="btn-tap" class="primary">Tap</button>
-            <button type="button" id="btn-double">Double tap</button>
-            <button type="button" id="btn-menu">Hold menu</button>
-            <button type="button" id="btn-wear" title="Simulate taking the glasses off and putting them on (key: W)">Take off</button>
+            <button type="button" id="btn-up" aria-label="Swipe up"><span class="ico" data-icon="up" aria-hidden="true"></span></button>
+            <button type="button" id="btn-down" aria-label="Swipe down"><span class="ico" data-icon="expand" aria-hidden="true"></span></button>
+            <button type="button" id="btn-tap" class="primary"><span class="ico" data-icon="tap" aria-hidden="true"></span><span class="btn-word">Tap</span></button>
+            <button type="button" id="btn-double"><span class="ico" data-icon="double" aria-hidden="true"></span><span class="btn-word">Double tap</span></button>
+            <button type="button" id="btn-menu"><span class="ico" data-icon="hold" aria-hidden="true"></span><span class="btn-word">Hold menu</span></button>
+            <button type="button" id="btn-wear" title="Simulate taking the glasses off and putting them on (key: W)"><span class="ico" data-icon="eye" aria-hidden="true"></span><span class="btn-word">Take off</span></button>
           </div>
 
           <div class="menu-panel" id="menu-panel" hidden>
             <p class="menu-label">Contextual menu</p>
             <div class="menu-items" id="menu-items"></div>
           </div>
+
+          <ul class="keys" id="keys" aria-label="Keyboard shortcuts"></ul>
 
           <p class="panel-note" id="panel-note"></p>
           <p class="host-line"><span id="host-status" role="status">Browser preview · no glasses host</span> · <a id="mode-link" href="?mock=1">Force demo data</a></p>

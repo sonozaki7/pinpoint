@@ -52,6 +52,8 @@ Pinpoint is built around the opposite rule. It never writes anything from nothin
 
 Send is a 5 second **"Sending… tap to undo"** countdown, not a second confirmation screen. After a send, the app returns to the next item that needs you.
 
+**Icons say who and where, words say what.** Each service is drawn as its own mark (T3 Code, Gmail, Notion, Telegram), each project as a lettered tile, and a line's state as an icon beside its word. A coding-agent thread, a Gmail draft and a Notion page share one control structure (same gestures, hold menu and keys; only the Send destination's mark differs). Details: [apps/glasses/README.md](apps/glasses/README.md#screens-and-gestures), hardware risks: [docs/device-readiness.md](docs/device-readiness.md) §9.
+
 Full gesture budgets per flow, with the phone comparison: [docs/ux-budget.md](docs/ux-budget.md).
 
 ## Who it is for
@@ -138,7 +140,7 @@ Why people would pay: the relay and the AI sorting have running costs, and the v
 
 ## Honest notes
 
-- **Built and tested in Even's official simulator.** No G2 or R1 hardware was available. Legibility, Bluetooth timing, ring-versus-temple input and the system exit dialog are unverified on a real device. [docs/device-readiness.md](docs/device-readiness.md) lists the hardware risks we found by reading Even's docs and templates.
+- **Built and tested in Even's official simulator.** No G2 or R1 hardware was available. The icon layer (image containers) is verified in the simulator only and falls back to words if the host refuses an image. Legibility, Bluetooth timing, ring-versus-temple input and the system exit dialog are unverified on a real device. [docs/device-readiness.md](docs/device-readiness.md) lists the hardware risks we found by reading Even's docs and templates.
 - **Sample versus real.** The website and the glasses default to a *sample* workspace with fictional data and a scripted agent reply after about 5 seconds. Receipts there end in `(sample)`. Real T3 Code, Notion, Gmail and Telegram only run on a paired desk.
 - **Live numbers are from Nov 24** and from an earlier version of the flow (before the gesture budget). The gesture budgets are enforced by tests against the current state machine.
 - **The relay is not end-to-end encrypted.** The cloud terminates TLS and sees bytes in flight. [docs/desk-pairing.md](docs/desk-pairing.md) states this in its threat notes.

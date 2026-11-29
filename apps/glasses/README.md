@@ -46,9 +46,41 @@ Lifecycle: the SDK's `FOREGROUND_ENTER`/`FOREGROUND_EXIT` events (and `document.
 
 Opening a deck starts on its first flagged line (or line 1), and a question-first deck opens straight on its options with the recommended first option focused. After a note the cursor moves to the next flagged line or the Send row, so nobody scrolls to find Send. The send row names the destination: `Send to Priya · 1 change` for a mail draft, `Post 1 comment` / `Approve` for a Notion page, and `Send · 1 change, 6 OK` for an agent.
 
-Rows are words, not a legend of symbols. The focused row is the only one with a `>` cursor and is drawn at brightness 4; every other row stays at brightness 2 and keeps a three-space indent aligned with the cursor. A row the user commented on ends with a right-aligned word: `CHANGE` for an objection, `NOTE` for a note, `CHANGED` for a draft sentence the server rewrote, or the chosen option for a question. A row the assistant flagged (high risk or a `flag`) ends with `CHECK` until the user comments. Nothing else is added.
+**Icons say who and where; words say what.** The service (T3 Code, Gmail, Notion, Telegram) is drawn as its own mark, the project as a lettered tile, the connection as a small icon, and a line's state as an icon beside the word that names it. Every number, summary, label and footer stays in words, because an icon on its own (a flag, a clock, a hold ring) is not something a person can read without learning it. The icon set is one file ([`shared/icons.ts`](../../shared/icons.ts)): the services are their real marks (T3 Code's `logo.svg`, MIT; Gmail, Notion, Telegram and Discord from Simple Icons, CC0; the marks belong to their owners and only name the service), everything else is a 24 × 24 line icon.
 
-The header reads `login-fix · 4 of 7 · 1 change · 1 note` (counts are omitted while zero and the title is shortened first). The quote pane shows the focused point's quote, the question's options, `Now: ...` after a draft edit, or `You said: ...` after a note. Footers stay in words: `Tap: talk · Double-tap: back`, `Tap: undo` while counting down, and `Tap: open · Hold: menu` on the inbox. Long strings are fitted with the firmware's own glyph widths (the `@evenrealities/pretext` tables) rather than a fixed character count, so `login-fix` is never cut while a long inbox row still stops before the list edge.
+| Where | Words (unchanged) | Icons added |
+| --- | --- | --- |
+| Inbox row | `login-fix` … `7 steps · 1 needs you` | the service's mark and the project tile, in place of the old `Agent` / `Mail` / `Notion` tag |
+| Inbox header | `Sample · 4 need you · 3 working · 7 done today` | the connection (cloud, computer, sample flask, offline) |
+| Review row | `4 Sign out every customer once … CHECK` | a flag beside `CHECK`; `pencil` beside `CHANGE`, `note` beside `NOTE`, `swap` beside `CHANGED`, a check beside a chosen answer |
+| Review header | `login-fix · 1 needs you · 1 change` | the service's mark and the project tile |
+| Send row | `Send · 1 change, 6 OK`, `Send to Priya`, `Approve` | the destination's mark (T3 Code, Gmail or Notion) |
+| Footer | `Tap: talk · Double-tap: back` | none on the glasses; the preview and the website draw the gesture's icon beside each verb |
+
+The focused row is still the only one with a `>` cursor. Brightness is still importance (text 4..1; icons use four matching gray levels).
+
+### One control structure for every source
+
+A T3 Code thread, a Gmail draft and a Notion page are reviewed with the same gestures, the same hold menu in the same order and the same pictograms; only the Send destination's icon changes (`shared/controls.ts`, enforced by `test/visual.test.ts`). The browser preview, the phone page and the website share one keyboard map, taken from Gmail and T3 Code:
+
+| Key | Does | Key | Does |
+| --- | --- | --- | --- |
+| `j` `k` / arrows | move | `e` | agree and send (inbox) |
+| `Enter` `o` | open / talk / choose | `c` | new task |
+| `Esc` `u` `Backspace` | back | `/` | ask (in a review) |
+| `h` `m` | hold menu | `r` | refresh |
+
+### How the icons reach the glasses
+
+Even Hub allows 8 text and 4 image containers per page, each image 20–288 × 20–144 px. In icon mode a page keeps all its words in text containers and adds at most three images beside them (`src/iconlayout.ts`): the service and project marks (`ico-rows` on the inbox, `ico-lead` in the header), the row-state gutter on a review, and a scroll chevron (`ico-more`). Images are drawn on a canvas as PNGs (`src/iconpaint.ts`), sent with `updateImageRawData` one at a time, and only when their pixels change. Moving the cursor never redraws an image: row icons depend on the data, not on focus.
+
+Icons are an enhancement with a floor of words:
+
+- The first page is always the words-only layout. The icon layer is rebuilt on top of it, so a host that rejects images still has a screen.
+- If the host refuses any image, the glasses repaint in words, say `Icons off` on the phone page, and stay there.
+- Because every word is still on screen, a host that accepts images but draws nothing only loses the marks, not the meaning.
+- The inbox hold menu and the phone page have **Words only** / **Show icons**; the choice is remembered (`pinpoint.icons`).
+- **Not verified on real glasses.** It is verified in the official simulator (v0.9.5), through the pinned SDK transport in `npm run test:ui` and by unit tests of the geometry. See [docs/device-readiness.md](../../docs/device-readiness.md) §9.
 
 ## Run the browser preview
 
@@ -119,9 +151,9 @@ npm run icon   # writes icon-24.png (24x24, 1-bit) and the 4x brand preview
 ## Checks
 
 ```sh
-npm test          # tsx --test: focus, four-row window, word labels, pixel fitting, exit repaint, icon, cloud API
+npm test          # tsx --test: focus, four-row window, word labels, pixel fitting, exit repaint, store icon, cloud API, icon set, control structure, icon layout limits, image fallback
 npm run build     # tsc --noEmit + vite build
-npm run test:ui   # 320–1440 px preview + mocked SDK transport, exit mode 1
+npm run test:ui   # 320–1440 px preview + mocked SDK transport (words layout and icon layer), exit mode 1
 ```
 
 The UI check needs Google Chrome or Playwright Chromium (`npx playwright install chromium`). The simulator check needs the simulator running with `--automation-port`, a demo server (pass its URL with `--server`), and macOS `say`/`afplay`/`ffmpeg` for the real voice note.

@@ -1,4 +1,8 @@
 import type { PageModel } from "../../../glasses/src/display";
+import { ACTIONS, GESTURES } from "../../../../shared/controls";
+import { APP_ICON, projectBadge } from "../../../../shared/icons";
+import { paintIcon, paintProject } from "../../../glasses/src/iconpaint";
+import type { Lead, PageVisual, Tone } from "../../../glasses/src/visual";
 
 /** The G2 panel is 576 × 288, one green. Draw it at 2× for a crisp texture. */
 const W = 576;
@@ -8,6 +12,8 @@ const FONT = '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
 const GREEN = "206, 255, 222";
 const GREEN_DIM = "132, 214, 168";
 const GREEN_FAINT = "96, 164, 126";
+/** Importance as light: the same four tones the glasses' images use. */
+const TONE_ALPHA: Record<Tone, number> = { hot: 1, warm: 0.86, cool: 0.62, dim: 0.4 };
 
 function fit(ctx: CanvasRenderingContext2D, text: string, max: number): string {
   if (ctx.measureText(text).width <= max) return text;
@@ -128,6 +134,12 @@ export class LensPainter {
     ctx.shadowColor = `rgba(${GREEN}, 0.48)`;
     ctx.shadowBlur = 6;
 
+    if (page.visual) {
+      this.drawVisual(page, page.visual);
+      ctx.restore();
+      return;
+    }
+
     this.drawHeader(page);
 
     let y = page.subtitle ? (this.compact ? 86 : 82) : 60;
@@ -177,6 +189,158 @@ export class LensPainter {
       ctx.fillStyle = `rgba(${GREEN_DIM}, ${this.compact ? 0.9 : 0.82})`;
       ctx.fillText(fit(ctx, page.subtitle, 532), 22, this.compact ? 56 + Math.max(0, size - 19) : 51);
     }
+  }
+
+  /** One icon in a tone, centred on (cx, cy). */
+  private icon(id: Parameters<typeof paintIcon>[1], cx: number, cy: number, size: number, tone: Tone, bold = false): void {
+    const color = `rgba(${GREEN}, ${TONE_ALPHA[tone]})`;
+    paintIcon(this.ctx, id, cx - size / 2, cy - size / 2, size, color, bold ? 2.4 : 2);
+  }
+
+  /** The service's mark, then the project's tile: who this screen is about. Returns the width used. */
+  private lead(lead: Lead | undefined, x: number, cy: number, size: number): number {
+    if (!lead) return 0;
+    if (lead.icon) {
+      this.icon(lead.icon, x + size / 2, cy, size, lead.tone);
+      return size;
+    }
+    if (!lead.app) return 0;
+    this.icon(APP_ICON[lead.app], x + size / 2, cy, size, lead.tone, true);
+    let used = size;
+    if (lead.project && projectBadge(lead.project)) {
+      const before = this.ctx.shadowBlur;
+      this.ctx.shadowBlur = 0;
+      paintProject(this.ctx, lead.project, x + size + 6, cy - size / 2, size, `rgba(${GREEN}, ${TONE_ALPHA[lead.tone]})`);
+      this.ctx.shadowBlur = before;
+      used += 6 + size;
+    }
+    return used;
+  }
+
+  /** Footer: the gesture's pictogram, then the verb it triggers, in words. */
+  private footerLine(visual: PageVisual, x: number, cy: number, size: number): void {
+    const ctx = this.ctx;
+    ctx.shadowBlur = 0;
+    if (visual.gestures.length === 0) {
+      ctx.font = `400 ${this.secondary}px ${FONT}`;
+      ctx.fillStyle = `rgba(${GREEN_FAINT}, 0.92)`;
+      ctx.fillText(fit(ctx, visual.footerText, 530), x, cy + 5);
+      return;
+    }
+    let cursor = x;
+    for (const item of visual.gestures) {
+      this.icon(GESTURES[item.gesture].icon, cursor + size / 2, cy, size, "cool");
+      cursor += size + 7;
+      const word = ACTIONS[item.action].name;
+      ctx.font = `500 ${Math.max(this.secondary, 14)}px ${FONT}`;
+      ctx.fillStyle = `rgba(${GREEN_DIM}, 0.95)`;
+      ctx.fillText(word, cursor, cy + 5);
+      cursor += ctx.measureText(word).width + 26;
+    }
+  }
+
+  /** The selected row: a soft band and a bar on the left, instead of a ">" glyph. */
+  private band(y: number, h: number): void {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = `rgba(${GREEN}, 0.09)`;
+    ctx.beginPath();
+    ctx.roundRect(14, y, 548, h, 7);
+    ctx.fill();
+    ctx.fillStyle = `rgba(${GREEN}, 0.95)`;
+    ctx.fillRect(14, y + 5, 3, h - 10);
+    ctx.restore();
+  }
+
+  /** A row's words on the left and its label (7 steps · 1 needs you, CHECK) right-aligned and quieter. */
+  private rowWords(title: string, label: string | undefined, x: number, baseline: number, right: number, focused: boolean, alpha: number): void {
+    const ctx = this.ctx;
+    let labelWidth = 0;
+    if (label) {
+      ctx.font = `500 ${this.compact ? 15 : 14}px ${FONT}`;
+      labelWidth = ctx.measureText(label).width;
+      ctx.fillStyle = `rgba(${focused ? GREEN : GREEN_DIM}, ${focused ? 0.95 : 0.85})`;
+      ctx.fillText(label, right - labelWidth, baseline);
+      labelWidth += 18;
+    }
+    const room = right - x - labelWidth;
+    shrinkToFit(ctx, title, focused ? 500 : 400, 20, 16, room);
+    ctx.fillStyle = focused ? `rgba(${GREEN}, 1)` : `rgba(${GREEN}, ${alpha})`;
+    if (focused) ctx.shadowBlur = 10;
+    ctx.fillText(fit(ctx, title, room), x, baseline);
+    ctx.shadowBlur = 6;
+  }
+
+  /**
+   * The icon-first screen, drawn from the same `PageVisual` the glasses send: the service's mark and the
+   * project at the left, a state icon beside the word that names it, and every word kept (the status line,
+   * "7 steps · 1 needs you", CHECK, the footer verbs). Icons say who and where; words say what.
+   */
+  private drawVisual(page: PageModel, visual: PageVisual): void {
+    const ctx = this.ctx;
+    const k = this.compact ? 1.18 : 1;
+    const isInbox = page.kind === "inbox";
+    const headCy = isInbox ? 30 : 28;
+
+    // header: lead, then the title words (with the status line on the inbox)
+    const leadW = this.lead(visual.lead, 22, headCy, 26 * k);
+    const titleX = 22 + leadW + (leadW ? 12 : 0);
+    const titleRoom = 554 - titleX;
+    shrinkToFit(ctx, visual.title, 500, 21, 14.5, titleRoom);
+    ctx.fillStyle = `rgba(${GREEN}, 0.98)`;
+    ctx.fillText(fit(ctx, visual.title, titleRoom), titleX, headCy + 7);
+    if (visual.subtitle) {
+      const size = this.compact ? this.secondary : 13;
+      ctx.font = `400 ${size}px ${FONT}`;
+      ctx.fillStyle = `rgba(${GREEN_DIM}, ${this.compact ? 0.9 : 0.82})`;
+      ctx.fillText(fit(ctx, visual.subtitle, titleRoom), titleX, headCy + 7 + size + 5);
+    }
+
+    let y = visual.subtitle ? 78 : 64;
+    if (isInbox && page.list && visual.rows.length > 0) {
+      const pitch = 36;
+      for (const row of visual.rows) {
+        const focused = row.text.startsWith("> ");
+        const cy = y + pitch / 2 - 2;
+        if (focused) this.band(y - 2, pitch - 2);
+        this.lead(row.lead, 24, cy, 24 * k);
+        const alpha = row.brightness <= 1 ? 0.6 : row.brightness >= 3 ? 0.92 : 0.74;
+        // One column for every title, with or without a project tile, so the words line up.
+        this.rowWords(row.title, row.label, 24 + 24 * k * 2 + 6 + 14, cy + 6, row.more ? 528 : 554, focused, alpha);
+        if (row.more) this.icon(row.more === "up" ? "up" : "expand", 548, cy, 16, "cool");
+        y += pitch;
+      }
+    } else if (page.kind === "review" && visual.rows.length > 0) {
+      const pitch = 34;
+      for (const row of visual.rows) {
+        const focused = row.text.startsWith("> ");
+        const cy = y + pitch / 2 - 3;
+        if (focused) this.band(y - 3, pitch - 3);
+        if (row.cue) this.icon(row.cue.icon, 32, cy, 22 * k, row.cue.tone, true);
+        const alpha = row.brightness >= 4 ? 0.94 : row.brightness <= 1 ? 0.62 : 0.86;
+        this.rowWords(row.title, row.label, 58, cy + 6, 554, focused, alpha);
+        y += pitch;
+      }
+    } else if (page.rows.length > 0) {
+      // options: numbered answers, one per row
+      for (const row of page.rows.slice(0, 4)) {
+        this.drawPointRow(row.text, row.brightness, y);
+        y += 34;
+      }
+    }
+
+    const pane = page.pane ?? page.message ?? "";
+    if (pane) {
+      const hasRows = page.rows.length > 0 || visual.rows.length > 0;
+      const top = hasRows ? y + 14 : 118;
+      ctx.font = `400 18.5px ${FONT}`;
+      ctx.fillStyle = `rgba(${GREEN}, 0.9)`;
+      const lines = wrapBalanced(ctx, pane.replace(/\s+/g, " ").trim(), 532, top > 220 ? 2 : 3);
+      for (const [index, line] of lines.entries()) ctx.fillText(line, 22, top + index * 22);
+    }
+
+    this.footerLine(visual, 22, this.compact ? 270 : 268, 22 * k);
   }
 
   private drawListRow(text: string, focused: boolean, y: number): void {

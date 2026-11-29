@@ -234,3 +234,41 @@ export async function setSamplePersona(persona: SamplePersona): Promise<void> {
     // localStorage still carries it when the host storage is unavailable.
   }
 }
+
+/** Whether the icon layer is on. Default on; off is remembered so a glasses build that dislikes images stays in words. */
+export const ICONS_STORAGE_KEY = "pinpoint.icons";
+
+function readIconsLocal(): boolean | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const value = window.localStorage.getItem(ICONS_STORAGE_KEY);
+    return value === "off" ? false : value === "on" ? true : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getIconsPreference(): Promise<boolean> {
+  const local = readIconsLocal();
+  if (local !== null) return local;
+  const stored = await withinBudget(
+    waitForEvenAppBridge().then((bridge) => bridge.getLocalStorage(ICONS_STORAGE_KEY)),
+    STORAGE_BUDGET_MS,
+  );
+  return stored !== "off";
+}
+
+export async function setIconsPreference(on: boolean): Promise<void> {
+  const value = on ? "on" : "off";
+  try {
+    if (typeof window !== "undefined") window.localStorage.setItem(ICONS_STORAGE_KEY, value);
+  } catch {
+    // The choice still holds for this run.
+  }
+  try {
+    const bridge = await waitForEvenAppBridge();
+    await bridge.setLocalStorage(ICONS_STORAGE_KEY, value);
+  } catch {
+    // localStorage still carries it when the host storage is unavailable.
+  }
+}

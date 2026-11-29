@@ -1,6 +1,9 @@
 import {
   AudioInputSource,
   CreateStartUpPageContainer,
+  ImageContainerProperty,
+  ImageRawDataUpdate,
+  ImageRawDataUpdateResult,
   ListContainerProperty,
   ListItemContainerProperty,
   MenuContainerProperty,
@@ -15,6 +18,10 @@ import {
 } from "@evenrealities/even_hub_sdk";
 import type { PageModel } from "./display";
 import { decodeInput, type Input } from "./events";
+import { iconLayoutFor, imageSignature, type ImageBox } from "./iconlayout";
+
+/** `text` is the words-only layout (always works); `icons` adds image containers with the icon layer. */
+export type LayoutMode = "text" | "icons";
 
 export interface TextBox {
   name: string;
@@ -33,6 +40,8 @@ export interface TextBox {
 export interface PageLayout {
   text: TextBox[];
   list?: { items: string[] };
+  /** Icon layer: image containers placed beside the text. Only present in `icons` mode. */
+  images?: ImageBox[];
 }
 
 const CAPTURE: Omit<TextBox, "id"> = {
@@ -44,7 +53,15 @@ function header(page: PageModel, id: number, y = 6, height = 28): TextBox {
   return { name: "header", id, content, brightness: 3, x: 16, y, width: 544, height };
 }
 
-export function layoutFor(page: PageModel): PageLayout {
+export function layoutFor(page: PageModel, mode: LayoutMode = "text"): PageLayout {
+  if (mode === "icons") {
+    const icons = iconLayoutFor(page);
+    if (icons) return { text: icons.text, images: icons.images };
+  }
+  return textLayoutFor(page);
+}
+
+function textLayoutFor(page: PageModel): PageLayout {
   if (page.kind === "inbox") {
     if (page.list) {
       return {
@@ -66,6 +83,12 @@ export function layoutFor(page: PageModel): PageLayout {
         { name: "footer", id: 4, content: page.footer, brightness: 2, x: 16, y: 252, width: 544, height: 30 },
       ],
     };
+  }
+
+  if (page.kind === "reader") {
+    return {text:[{...CAPTURE,id:1},header(page,2,6,55),
+      {name:"pane",id:3,content:page.pane??"",brightness:4,x:18,y:74,width:540,height:162,padding:0},
+      {name:"footer",id:4,content:page.footer,brightness:2,x:18,y:252,width:540,height:28}]};
   }
 
   if (page.kind === "review") {
@@ -139,6 +162,17 @@ function toTextContainers(boxes: readonly TextBox[]): TextContainerProperty[] {
   }));
 }
 
+function toImages(images: readonly ImageBox[] | undefined): ImageContainerProperty[] {
+  return (images ?? []).map((box) => new ImageContainerProperty({
+    xPosition: box.x,
+    yPosition: box.y,
+    width: box.width,
+    height: box.height,
+    containerID: box.id,
+    containerName: box.name,
+  }));
+}
+
 function toMenu(page: PageModel): MenuContainerProperty | undefined {
   if (page.menu.length === 0) return undefined;
   return new MenuContainerProperty({
@@ -167,31 +201,41 @@ function toList(page: PageModel): ListContainerProperty[] {
   })];
 }
 
-export function createLayout(page: PageModel): CreateStartUpPageContainer {
-  const layout = layoutFor(page);
+export function createLayout(page: PageModel, mode: LayoutMode = "text"): CreateStartUpPageContainer {
+  const layout = layoutFor(page, mode);
   const text = toTextContainers(layout.text);
-  const list = toList(page);
+  const list = layout.images ? [] : toList(page);
+  const images = toImages(layout.images);
   return new CreateStartUpPageContainer({
-    containerTotalNum: text.length + list.length,
+    containerTotalNum: text.length + list.length + images.length,
     textObject: text,
     listObject: list,
+    ...(images.length > 0 ? { imageObject: images } : {}),
     menuObject: toMenu(page),
   });
 }
 
-export function rebuildLayout(page: PageModel): RebuildPageContainer {
-  const layout = layoutFor(page);
+export function rebuildLayout(page: PageModel, mode: LayoutMode = "text"): RebuildPageContainer {
+  const layout = layoutFor(page, mode);
   const text = toTextContainers(layout.text);
-  const list = toList(page);
+  const list = layout.images ? [] : toList(page);
+  const images = toImages(layout.images);
   return new RebuildPageContainer({
-    containerTotalNum: text.length + list.length,
+    containerTotalNum: text.length + list.length + images.length,
     textObject: text,
     listObject: list,
+    ...(images.length > 0 ? { imageObject: images } : {}),
     menuObject: toMenu(page),
   });
 }
 
-function shapeOf(page: PageModel): string {
+function shapeOf(page: PageModel, layout: PageLayout): string {
+  if (layout.images) {
+    // Icon layout: any change in which containers exist, or how big the images are, needs a rebuild.
+    const names = layout.text.map((box) => box.name).join(",");
+    const sizes = layout.images.map((box) => `${box.name}${box.width}x${box.height}`).join(",");
+    return `${page.kind}:icons:${names}|${sizes}`;
+  }
   const shape = page.list
     ? `list${page.list.length}`
     : page.message !== undefined
@@ -200,9 +244,9 @@ function shapeOf(page: PageModel): string {
   return `${page.kind}:${shape}`;
 }
 
-function fullSignature(page: PageModel): string {
+function fullSignature(page: PageModel, layout: PageLayout): string {
   return [
-    shapeOf(page),
+    shapeOf(page, layout),
     page.title,
     page.subtitle ?? "",
     page.list?.join("\u0001") ?? "",
@@ -211,6 +255,9 @@ function fullSignature(page: PageModel): string {
     page.pane ?? "",
     page.footer,
     page.menu.map((item) => `${item.id}:${item.label}`).join("\u0001"),
+    layout.images
+      ? [...layout.text.map(signature), ...layout.images.map(imageSignature)].join("\u0001")
+      : "",
   ].join("\u0002");
 }
 
@@ -269,7 +316,14 @@ export function exitDialogStep(
 export interface ConnectEvenOptions {
   /** Injectable for tests; production waits for the host bridge. */
   bridge?: EvenAppBridge;
+  /** Start with the icon layer on. It switches itself off, and says so, if the host rejects an image. */
+  icons?: boolean;
+  /** Draws one image box to PNG bytes (base64). Production draws on a canvas; tests inject a stub. */
+  rasterize?: (box: ImageBox) => Promise<string>;
 }
+
+/** An image the host refused: the icon layer cannot be trusted on this device, so fall back to words. */
+class ImageRejected extends Error {}
 
 export async function connectEven(
   getPage: () => PageModel,
@@ -278,14 +332,20 @@ export async function connectEven(
   options: ConnectEvenOptions = {},
 ) {
   const bridge = options.bridge ?? await waitForEvenAppBridge();
+  const rasterize = options.rasterize;
+  // The first page is always the words-only layout, which is the one proven on the host. The icon layer
+  // is rebuilt on top of it on the first render, so a host that rejects images still has a screen.
+  let mode: LayoutMode = options.icons && rasterize ? "icons" : "text";
   const initial = getPage();
   const result = await bridge.createStartUpPageContainer(createLayout(initial));
   if (result !== StartUpPageCreateResult.success) {
     throw new Error("Even Hub rejected the initial display");
   }
-  let shape = shapeOf(initial);
-  let full = fullSignature(initial);
-  let signatures = new Map(layoutFor(initial).text.map((box) => [box.name, signature(box)]));
+  const initialLayout = layoutFor(initial);
+  let shape = shapeOf(initial, initialLayout);
+  let full = fullSignature(initial, initialLayout);
+  let signatures = new Map(initialLayout.text.map((box) => [box.name, signature(box)]));
+  const imageSigs = new Map<string, string>();
   let exitDialogOpen = false;
   const writes = new SerialWrites();
 
@@ -331,17 +391,57 @@ export async function connectEven(
   setHostStatus(connected);
   console.info("[pinpoint] ready");
 
+  /** Send the images that changed. A refusal throws ImageRejected so the caller can drop to words. */
+  async function sendImages(images: readonly ImageBox[] | undefined) {
+    if (!images || !rasterize) return;
+    for (const box of images) {
+      const sig = imageSignature(box);
+      if (imageSigs.get(box.name) === sig) continue;
+      const data = await rasterize(box);
+      const outcome = await bridge.updateImageRawData(new ImageRawDataUpdate({
+        containerID: box.id,
+        containerName: box.name,
+        imageData: data,
+      }));
+      if (outcome !== ImageRawDataUpdateResult.success) {
+        throw new ImageRejected(`Even Hub rejected image ${box.name}: ${String(outcome)}`);
+      }
+      imageSigs.set(box.name, sig);
+    }
+  }
+
+  async function rebuild(page: PageModel, layout: PageLayout) {
+    const ok = await bridge.rebuildPageContainer(rebuildLayout(page, mode));
+    if (!ok) throw new Error("Even Hub rejected the page rebuild");
+    shape = shapeOf(page, layout);
+    full = fullSignature(page, layout);
+    signatures = new Map(layout.text.map((box) => [box.name, signature(box)]));
+    imageSigs.clear();
+  }
+
   async function apply(page: PageModel, force = false) {
-    const nextFull = fullSignature(page);
+    try {
+      await applyOnce(page, force);
+    } catch (error) {
+      if (!(error instanceof ImageRejected)) throw error;
+      // Icons are an enhancement. Say so once, go back to words, and stay there until the user turns them on.
+      console.error("[pinpoint] icons", error);
+      setHostStatus("Icons off: the glasses refused an image");
+      mode = "text";
+      await rebuild(page, layoutFor(page, mode));
+    }
+  }
+
+  async function applyOnce(page: PageModel, force: boolean) {
+    const layout = layoutFor(page, mode);
+    const nextFull = fullSignature(page, layout);
     if (!force && nextFull === full) return;
-    const nextShape = shapeOf(page);
-    const layout = layoutFor(page);
-    if (force || nextShape !== shape || page.kind === "inbox") {
-      const ok = await bridge.rebuildPageContainer(rebuildLayout(page));
-      if (!ok) throw new Error("Even Hub rejected the page rebuild");
-      shape = nextShape;
-      full = nextFull;
-      signatures = new Map(layout.text.map((box) => [box.name, signature(box)]));
+    const nextShape = shapeOf(page, layout);
+    // The native list cannot be edited in place, so the words-only inbox is always rebuilt.
+    const mustRebuild = force || nextShape !== shape || (!layout.images && page.kind === "inbox");
+    if (mustRebuild) {
+      await rebuild(page, layout);
+      await sendImages(layout.images);
       return;
     }
     for (const box of layout.text) {
@@ -357,6 +457,7 @@ export async function connectEven(
       signatures.set(box.name, next);
     }
     full = nextFull;
+    await sendImages(layout.images);
   }
 
   return {
@@ -365,6 +466,15 @@ export async function connectEven(
         console.error("[pinpoint] display", error);
         setHostStatus("Even Hub display update failed");
       });
+    },
+    /** Whether the glasses are drawing the icon layer right now. */
+    iconsOn(): boolean {
+      return mode === "icons";
+    },
+    /** Switch the icon layer on or off and repaint. Off always works; on needs a way to draw images. */
+    setIcons(on: boolean): Promise<void> {
+      mode = on && rasterize ? "icons" : "text";
+      return repaint() as Promise<void>;
     },
     async exit() {
       exitDialogOpen = true;

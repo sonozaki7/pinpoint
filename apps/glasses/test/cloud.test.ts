@@ -47,7 +47,7 @@ test("the sample workspace names itself, offers Reset sample, and explains the e
   const review = openDeck(startReview(state, item), createLoginDeck());
   assert.deepEqual(
     pageFor(review, 1_000).menu.map((entry) => entry.label),
-    ["Ask", "Send review", "Read on phone", "Clear notes", "Refresh", "Reset sample"],
+    ["Ask", "Read output", "Send review", "Read on phone", "Clear notes", "Refresh", "Reset sample"],
   );
 });
 

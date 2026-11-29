@@ -261,11 +261,15 @@ export class PinpointService {
   async getDeckHttp(threadId: string, deviceId = LOCAL_DEVICE): Promise<DeckLookup> {
     if (threadId === CATCH_UP_ID) {
       const found = await this.catchUp.forDevice(deviceId).catch(() => undefined);
-      return found ? { status: 'ready', deck: found.deck } : { status: 'missing' };
+      return found ? { status: 'ready', deck: publicDeck(found.deck, found.source) } : { status: 'missing' };
     }
     try {
       const lookup = await this.inbox.getDeck(threadId, false);
-      return lookup.status === 'ready' ? { status: 'ready', deck: publicDeck(lookup.deck) } : lookup;
+      if (lookup.status !== 'ready') return lookup;
+      // The normal inbox lookup already fetched this source. If it changes while a
+      // deck builds, publicDeck refuses to mix the newer text with the older points.
+      const source = await this.inbox.sourceForThread(threadId).catch(() => undefined);
+      return { status: 'ready', deck: publicDeck(lookup.deck, source) };
     } catch (error) {
       throw new HttpError(502, `Could not load deck: ${errorMessage(error)}`, 't3_error');
     }

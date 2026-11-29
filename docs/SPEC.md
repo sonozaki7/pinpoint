@@ -10,7 +10,7 @@
 > | §6 T3 client | Still accurate for T3 | [t3-api-notes.md](t3-api-notes.md) |
 > | §7 splitter | Now also sorts to "needs you", with grounded evidence; DeepSeek is the default model | [connectors.md](connectors.md), `apps/server/src/core/` |
 > | §8 composer | Still accurate for agent reviews | `apps/server/src/core/composer.ts` |
-> | §10 glasses UX | Preview screen removed; 5 s undo, auto-advance, voice auto-stop, words not symbols | [ux-budget.md](ux-budget.md), [apps/glasses/README.md](../apps/glasses/README.md) |
+> | §10 glasses UX | Preview screen removed; 5 s undo, auto-advance, voice auto-stop, the service as its own mark, words for meaning (2026-11-28) | [ux-budget.md](ux-budget.md), [apps/glasses/README.md](../apps/glasses/README.md) |
 > | §11 Telegram | Status icons, one notifying card, receipts | [telegram-setup.md](telegram-setup.md) |
 > | §13 acceptance | Replaced by tests and the submission checklist | [SUBMIT-CHECKLIST.md](SUBMIT-CHECKLIST.md) |
 >

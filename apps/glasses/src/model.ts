@@ -1,9 +1,10 @@
+import { moveReading, pauseReading, toggleReading, type ReadingView } from "./reading-flow";
 import type {
   AgentStatus, AppId, AskResult, Deck, EditResult, Health, InboxItem, Note, Point, PreviewResult,
   ReviewDraft, SendResult, TaskResult,
 } from "../../../shared/contract";
 export type ScreenName =
-  | "inbox" | "review" | "options" | "preview" | "countdown" | "receipt" | "task";
+  | "inbox" | "reader" | "review" | "options" | "preview" | "countdown" | "receipt" | "task";
 
 /** The cloud sample workspace's story: everyday errands, coding agents, or both. */
 export type SamplePersona = "everyday" | "developer" | "mixed";
@@ -71,6 +72,7 @@ export interface AskNotice {
 
 export interface State {
   screen: ScreenName;
+  reading: ReadingView | null;
   demo: boolean;
   loading: boolean;
   offline: boolean;
@@ -173,6 +175,7 @@ export const SWIPE_DEBOUNCE_MS = 250;
 export function initialState(options: { demo: boolean; loading: boolean; cloud?: boolean }): State {
   return {
     screen: "inbox",
+    reading: null,
     reviewApp: null,
     countdownStartedAt: null,
     pendingSend: null,
@@ -411,6 +414,7 @@ export function setInboxFocus(state: State, index: number): State {
 
 
 export function moveFocus(state: State, delta: number): State {
+  if (state.screen === "reader") return moveReading(state, delta);
   if (state.screen === "inbox") {
     return setInboxFocus(state, state.inboxFocus + delta);
   }
@@ -455,6 +459,7 @@ export function startReview(state: State, item: InboxItem): State {
   return {
     ...state,
     screen: "review",
+    reading: null,
     deck: null,
     loadingThreadId: item.threadId,
     reviewThreadId: item.threadId,
@@ -507,6 +512,7 @@ export function openDeck(state: State, deck: Deck): State {
   const point = deck.points[focus];
   const next: State = {
     ...state,
+    reading: null,
     // A question opens straight on its answer options; any other point opens
     // in the list. This is the "start where it matters" rule.
     screen: reviewKind === "review" && point?.kind === "question" ? "options" : "review",
@@ -547,6 +553,7 @@ export function openDeck(state: State, deck: Deck): State {
 
 export function mergeDeck(state: State, deck: Deck): State {
   if (state.deck?.threadId !== deck.threadId) return state;
+  if (state.screen === "reader") state = { ...pauseReading(state), screen: "review", reading: null };
   const pointIds = new Set(deck.points.map((point) => point.id));
   const notes = state.notes.filter((note) => pointIds.has(note.pointId));
   const seen = state.seen.filter((id) => pointIds.has(id));
@@ -581,6 +588,7 @@ export function backToInbox(state: State): State {
   return {
     ...state,
     screen: "inbox",
+    reading: null,
     deck: null,
     loadingThreadId: null,
     reviewThreadId: null,
@@ -758,7 +766,7 @@ export function recordingFailed(state: State, message: string, now: number): Sta
 export function wearChanged(state: State, worn: boolean): PressResult {
   if (state.worn === worn) return { state };
   const known = state.worn !== null;
-  const next: State = { ...state, worn };
+  const next: State = { ...pauseReading(state), worn };
   if (!worn) {
     if (next.recordingStartedAt === null) return { state: next };
     const { state: dropped } = recordingOnSurface(next);
@@ -1097,6 +1105,7 @@ export function finishSend(state: State): State {
   return {
     ...state,
     screen: "inbox",
+    reading: null,
     inbox,
     inboxFocus,
     deck: null,
@@ -1141,6 +1150,7 @@ export function resetWorkspace(state: State): State {
   return {
     ...state,
     screen: "inbox",
+    reading: null,
     loading: true,
     offline: false,
     offlineMessage: null,
@@ -1200,6 +1210,7 @@ export function draftFor(state: State, now: number): ReviewDraft | null {
  * highlighted instead of a stale `inboxFocus` from an earlier swipe.
  */
 export function press(state: State, now: number, listIndex?: number): PressResult {
+  if (state.screen === "reader") return { state: toggleReading(state, now) };
   if (state.screen === "inbox") {
     if (state.loading || state.offline || state.inbox.length === 0) {
       return { state, effect: { type: "retry" } };
@@ -1293,6 +1304,7 @@ function pressCatchUp(state: State, deck: Deck, now: number): PressResult {
 }
 
 export function doubleTap(state: State): PressResult {
+  if (state.screen === "reader") return { state: { ...pauseReading(state), screen: "review" } };
   if (state.sending) return { state };
   if (state.screen === "inbox") {
     return { state, effect: { type: "exit" } };

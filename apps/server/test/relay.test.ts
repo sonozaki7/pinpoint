@@ -306,10 +306,15 @@ describe('desk WebSocket relay', () => {
         expect(deckResponse.status).toBe(200);
         const deck = (await deckResponse.json()) as {
           threadId: string;
+          sourceMessageId: string;
+          sourceText?: string;
           points: { id: string; quote: string }[];
         };
         expect(deck.threadId).toBe(first.threadId);
         expect(deck.points.length).toBeGreaterThan(0);
+        const original = await context.t3.getSource(first.threadId);
+        expect(deck.sourceMessageId).toBe(original.sourceMessageId);
+        expect(deck.sourceText).toBe(original.text);
 
         // Method, path, query, content type and body all survive the relay.
         const reviewResponse = await fetch(

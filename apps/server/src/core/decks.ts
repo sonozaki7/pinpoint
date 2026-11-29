@@ -272,11 +272,26 @@ export async function buildDeck(
   }
 }
 
-/** A deck for the glasses: block anchors stay on the server. */
-export function publicDeck(deck: Deck): Deck {
+/** Leave room for the deck itself inside the existing 2 MB desk-relay response cap. */
+const MAX_PUBLIC_SOURCE_BYTES = 1024 * 1024;
+
+/**
+ * A deck for the glasses: block anchors and linked-note evidence stay on the server.
+ * A full reading copy is supplied only from the matching original snapshot, never
+ * an old cached field, a summary, or concatenated quotes. A source changed during a
+ * slow split is deliberately omitted rather than attached to the wrong review.
+ */
+export function publicDeck(deck: Deck, source?: Pick<AttentionSource, 'sourceMessageId' | 'text'>): Deck {
+  const { sourceText: _untrustedSource, ...withoutSource } = deck;
+  const matchingSource = source
+    && source.sourceMessageId === deck.sourceMessageId
+    && source.text.length > 0
+    && deck.points.every((point) => source.text.includes(point.quote))
+    && Buffer.byteLength(JSON.stringify(source.text), 'utf8') <= MAX_PUBLIC_SOURCE_BYTES;
   return {
-    ...deck,
+    ...withoutSource,
     points: deck.points.map(({ anchor: _anchor, ...point }) => point),
+    ...(matchingSource ? { sourceText: source.text } : {}),
   };
 }
 

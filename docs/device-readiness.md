@@ -443,4 +443,17 @@ Run these on the **installed beta build**, not on QR (Local Testing "cannot vali
 | Do swipes emit SCROLL events with non-scrollable content? | §3.4: review navigation | swipe four times on the review screen |
 | Does the exit dialog really clear the page on this firmware? | §5.2: blank-screen recovery | tap No on the dialog and look |
 | Review turnaround time | store path feasibility | not published anywhere in the docs; assume days, not hours |
+| Do image containers draw, update and stay in step on a real G2 (icon layer, §9)? | the default screens use up to 4 images per page | install the beta, open the inbox and a review; if anything looks wrong, hold menu → Words only |
 | Does QR dev mode enforce the whitelist? | a green QR test may hide §1 bugs | docs imply no (manifest checks are skipped in dev); confirm by pointing the dev build at a non-whitelisted host |
+
+## 9. Icon layer (added 2026-11-28)
+
+The default screens use image containers for the service and project marks, the row-state icons and a scroll chevron. All words stay in text containers. Platform limits as read from the SDK 0.0.16 types and the simulator notes: **8 text + 4 image containers**, each image **20–288 × 20–144 px**, `containerTotalNum` ≤ 12, image data sent after the container exists (`updateImageRawData`, PNG or raw Gray8/Gray4), one image channel (writes are serialized by `SerialWrites`).
+
+| Page | Text containers | Images |
+|---|---|---|
+| Inbox | capture, header, 4 rows, footer (≤ 7) | `ico-lead` (connection), `ico-rows` (service + project), `ico-more` (scroll chevron) |
+| Review | capture, header, 4 rows, pane, footer (8, same as the words layout) | `ico-lead` (service + project), `ico-rows` (row state) |
+| Options, countdown, receipt, task | ≤ 7 | `ico-lead` |
+
+What is verified: container counts, sizes, ids, non-overlap with the text and the SDK's own `validateEvenHubPageContainer` (unit tests); PNG images sent once through the pinned SDK transport (`npm run test:ui`); the real rendering in the official simulator 0.9.5. What is not: BLE transfer time, redraw flicker on `updateImageRawData`, the gray levels (the simulator shows the four tones almost alike), legibility of the Notion and T3 marks at 22 px on the real panel, and whether the exit-dialog wedge in §5.2 also stalls the image channel. Mitigations built in: the first page is always words; any refused image repaints in words and stays there; **Words only** in the inbox hold menu and on the phone page; images are redrawn only when their pixels change, never on a cursor move; and because no word was removed, a failed image costs the marks, not the meaning.

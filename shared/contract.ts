@@ -80,6 +80,8 @@ export interface Point {
 export interface Deck {
   threadId: string;
   sourceMessageId: string;
+  /** Exact original output for the reader, bound to this sourceMessageId. Omitted when unavailable. */
+  sourceText?: string;
   title: string;
   attention: ThreadAttention;
   headline: string; // <= 44 chars

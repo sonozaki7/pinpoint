@@ -1,6 +1,6 @@
 import "./site.css";
 import type { AppId, InboxItem } from "../../../shared/contract";
-import { MENU, pageFor, type PageModel } from "../../glasses/src/display";
+import { MENU, MENU_ICON, pageFor, type PageModel } from "../../glasses/src/display";
 import {
   adoptInbox, applyAsk, applyEdit, applyHealth, applyTask, applyVoice, askFailed, beginAsk,
   beginAskLoading, beginTask, beginTaskTranscribing, cancelCountdown, cancelTask, chooseOption,
@@ -21,6 +21,9 @@ import { Hand } from "./pov/hand";
 import {
   destinationFor, renderReceipt, sampleReply, sampleResult, tallyLine, type Sent, type SentReview,
 } from "./pov/receipt";
+import { iconNode } from "../../glasses/src/iconhtml";
+import { keyAction } from "../../../shared/controls";
+import { appTileSvg, iconSvg, isIconId } from "../../../shared/icons";
 import type { Hero } from "./scene/hero";
 
 const $ = <T extends HTMLElement>(selector: string): T => {
@@ -815,7 +818,9 @@ function paintMenu(): void {
     const button = document.createElement("button");
     button.type = "button";
     button.role = "menuitem";
-    button.textContent = entry.label;
+    const icon = MENU_ICON[entry.id];
+    if (icon) button.append(iconNode(icon, 16));
+    button.append(document.createTextNode(entry.label));
     button.tabIndex = -1;
     button.classList.toggle("is-on", index === menuIndex);
     button.addEventListener("click", () => {
@@ -1172,14 +1177,30 @@ window.addEventListener("keydown", (event) => {
   if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
   // Enter belongs to a focused button or link; the other ring keys work from anywhere.
   if (event.key === "Enter" && target?.closest("button, a") && !target.closest("#ring")) return;
-  const actions: Record<string, Gesture | undefined> = {
-    ArrowUp: "up", ArrowDown: "down", Enter: "tap", Escape: "double", h: "hold", H: "hold",
-  };
-  const action = actions[event.key];
-  if (!action) return;
+  const mapped = keyAction(event.key);
+  if (!mapped) return;
   event.preventDefault();
-  void handleGesture(action);
+  if (mapped.kind === "shortcut") {
+    // e agrees, c starts a task, / asks: the same entries the hold menu offers, only when this screen has them.
+    const id = { agree: MENU.agree, ask: MENU.ask, newTask: MENU.newTask, refresh: MENU.refresh }[mapped.shortcut];
+    const offered = pageFor(state, Date.now()).menu.filter((entry) => !HIDDEN_MENU.has(entry.id));
+    if (offered.some((entry) => entry.id === id)) void handleMenu(id);
+    return;
+  }
+  void handleGesture(mapped.gesture);
 });
+
+/** Static icons in the page: `<span class="ico" data-icon="tap">` and service tiles `<span data-app="gmail">`. */
+function hydrateIcons(): void {
+  document.querySelectorAll<HTMLElement>("[data-app]").forEach((node) => {
+    node.innerHTML = appTileSvg(node.dataset.app as AppId, Number(node.dataset.size) || 22);
+  });
+  document.querySelectorAll<HTMLElement>("[data-icon]").forEach((node) => {
+    const id = node.dataset.icon ?? "";
+    if (isIconId(id)) node.innerHTML = iconSvg(id, Number(node.dataset.size) || 18);
+  });
+}
+hydrateIcons();
 
 // The panel's drawn type size depends on its rendered width, so redraw when a
 // rotated phone (or a resized desktop window) changes the layout.

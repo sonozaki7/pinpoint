@@ -1,5 +1,7 @@
+import { startReading, pauseReading, tickReading, reviewReadingPoint } from "./reading-flow";
+import { readerSetSpeed } from "./reader";
 import "./style.css";
-import type { InboxItem, ThreadAttention } from "../../../shared/contract";
+import type { AppId, InboxItem, ThreadAttention } from "../../../shared/contract";
 import {
   APP_VERSION, DEVICE_BUILD, HttpPinpointApi, formatPairCode, isNetworkFailure,
   normalizePairCode, pairingStatusText, SERVER_IS_CLOUD, SERVER_URL,
@@ -16,8 +18,13 @@ import {
   startInboxCountdown, startMarkSeen, startReview, taskDue, taskFailed, taskHeard, RECEIPT_HOLD_MS,
   TASK_HOLD_MS, wearChanged, type Effect, type SamplePersona, type State,
 } from "./model";
-import { MENU, pageFor, personaForMenu, type PageModel } from "./display";
-import { getSamplePersona, setDeskToken, setSamplePersona } from "./device";
+import { MENU, MENU_ICON, pageFor, personaForMenu, type PageModel } from "./display";
+import { getIconsPreference, getSamplePersona, setDeskToken, setIconsPreference, setSamplePersona } from "./device";
+import { keyAction, SHORTCUT_LEGEND } from "../../../shared/controls";
+import { APP_COLOR, APP_NAME, iconSvg, isIconId, type IconId } from "../../../shared/icons";
+import { appTileNode, gesturesNode, iconNode, leadNode, projectNode } from "./iconhtml";
+import { rasterizeImage } from "./iconpaint";
+import { connectionIcon, inboxItemVisual } from "./visual";
 import { connectEven } from "./even";
 import type { Input } from "./events";
 import { PcmRecorder, SilenceGate } from "./voice";
@@ -27,7 +34,7 @@ const forceMock = params.get("mock") === "1";
 const bootedAt = Date.now();
 
 // ?mock=1 is the website's offline demo; add &sample=1 to also get the sample-only menu entries.
-let api: PinpointApi = new MockPinpointApi({ extended: forceMock, sample: params.get("sample") === "1" });
+let api: PinpointApi = new MockPinpointApi({ extended: forceMock, sample: params.get("sample") === "1", workday: params.get("workday") === "1" });
 let state = initialState({ demo: forceMock, loading: true, cloud: SERVER_IS_CLOUD });
 const recorder = new PcmRecorder();
 const silence = new SilenceGate();
@@ -71,6 +78,14 @@ const el = {
   menuButton: document.querySelector<HTMLButtonElement>("#btn-menu")!,
   wear: document.querySelector<HTMLButtonElement>("#btn-wear")!,
   modeLink: document.querySelector<HTMLAnchorElement>("#mode-link")!,
+  conn: document.getElementById("conn-icon")!,
+  sources: document.getElementById("sources")!,
+  projects: document.getElementById("projects")!,
+  projectsCard: document.getElementById("projects-card")!,
+  keys: document.getElementById("keys")!,
+  resetLabel: document.getElementById("reset-label")!,
+  iconsButton: document.querySelector<HTMLButtonElement>("#btn-icons")!,
+  iconsLabel: document.getElementById("icons-label")!,
   phoneStatus: document.getElementById("phone-status")!,
   phoneServer: document.getElementById("phone-server")!,
   phoneVersion: document.getElementById("phone-version")!,
@@ -86,14 +101,25 @@ const el = {
   deskNote: document.getElementById("desk-note")!,
 };
 
+/** The caption inside an icon button; the icon stays. */
+const word = (button: HTMLElement): HTMLElement => button.querySelector<HTMLElement>(".btn-word") ?? button;
+
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function setText(node: HTMLElement, value: string) {
   if (node.textContent !== value) node.textContent = value;
 }
 
-function render() {
+/** The page as shown now: the inbox hold menu also carries the icons switch when there is a glasses host. */
+function livePage(): PageModel {
   const page = pageFor(state, Date.now());
+  if (page.kind !== "inbox" || !hardware) return page;
+  const label = hardware.iconsOn() ? "Words only" : "Show icons";
+  return { ...page, menu: [...page.menu, { id: MENU.icons, label }] };
+}
+
+function render() {
+  const page = livePage();
   renderBrowser(page);
   void hardware?.render(page);
   updateButtons();
@@ -103,35 +129,66 @@ function render() {
   scheduleClock();
 }
 
+function el_(tag: string, className: string, text?: string): HTMLElement {
+  const node = document.createElement(tag);
+  node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+/** The glasses preview: the service and project icons, a state icon beside each word, and every word. */
 function renderBrowser(page: PageModel) {
+  const visual = page.visual;
   setText(el.badge, state.demo ? "Demo data" : state.cloud ? "Pinpoint Cloud" : "Live server");
-  setText(el.head, page.subtitle ? `${page.title}\n${page.subtitle}` : page.title);
+
+  el.pane.closest<HTMLElement>(".glasses")?.setAttribute("data-screen", page.kind);
+  el.head.replaceChildren();
+  if (visual) {
+    const titles = el_("span", "titles");
+    titles.append(el_("b", "", visual.title));
+    if (visual.subtitle) titles.append(el_("i", "", visual.subtitle));
+    el.head.append(leadNode(visual.lead), titles);
+  } else {
+    setText(el.head, page.subtitle ? `${page.title}\n${page.subtitle}` : page.title);
+  }
   setText(el.pane, page.pane ?? page.message ?? "");
-  setText(el.footer, page.footer);
+
+  el.footer.replaceChildren();
+  if (visual && visual.gestures.length > 0) el.footer.append(gesturesNode(visual.gestures));
+  else el.footer.append(document.createTextNode(visual?.footerText ?? page.footer));
 
   const hasList = Boolean(page.list);
   el.list.hidden = !hasList;
   el.list.replaceChildren();
   if (page.list) {
-    page.list.forEach((text, index) => {
-      const item = document.createElement("li");
-      item.textContent = text;
-      item.className = index === state.inboxFocus ? "selected" : "";
-      item.addEventListener("click", () => {
+    state.inbox.forEach((item, index) => {
+      const info = inboxItemVisual(item);
+      const row = document.createElement("li");
+      row.className = index === state.inboxFocus ? "selected" : "";
+      row.setAttribute("aria-label", `${item.title}, ${item.summary}`);
+      row.append(leadNode(info.lead), el_("span", "title", item.title), el_("span", "label", item.summary));
+      row.addEventListener("click", () => {
         state = setInboxFocus(state, index);
         handleInput({ kind: "tap", listIndex: index });
       });
-      el.list.append(item);
+      el.list.append(row);
     });
   }
 
-  el.rows.hidden = page.rows.length === 0;
+  el.rows.hidden = page.rows.length === 0 && !(visual && visual.rows.length > 0 && page.kind === "review");
   el.rows.replaceChildren();
-  page.rows.forEach((row) => {
+  const rows = page.kind === "review" && visual
+    ? visual.rows
+    : page.rows.map((row) => ({ text: row.text, title: row.text, label: undefined, brightness: row.brightness, cue: undefined }));
+  rows.forEach((row) => {
     const node = document.createElement("div");
     node.className = "row";
     node.dataset.brightness = String(row.brightness);
-    node.textContent = row.text;
+    const cue = el_("span", "cue");
+    if (row.cue) cue.append(iconNode(row.cue.icon, 18, row.cue.tone));
+    const focused = row.text.startsWith("> ");
+    node.append(cue, el_("span", "text", `${focused ? "> " : ""}${row.title}`));
+    if (row.label) node.append(el_("span", "label", row.label));
     el.rows.append(node);
   });
   el.pane.hidden = !(page.pane ?? page.message);
@@ -143,7 +200,7 @@ function updateButtons() {
   const ask = state.ask;
   const catchUp = isCatchUp(state);
   const catchLine = catchUp ? state.deck?.points[state.focus] : undefined;
-  setText(el.tap, state.screen === "inbox"
+  setText(word(el.tap), state.screen === "inbox"
     ? "Open"
     : state.screen === "task"
       ? state.task?.phase === "confirm"
@@ -174,7 +231,7 @@ function updateButtons() {
                     : routineGroupFocused(state)
                       ? "Expand"
                       : sendRow ? "Send" : focusedPoint(state)?.kind === "question" ? "Options" : "Talk");
-  setText(el.double, state.screen === "countdown"
+  setText(word(el.double), state.screen === "countdown"
     ? "Undo"
     : state.screen === "receipt"
       ? "Inbox"
@@ -183,8 +240,8 @@ function updateButtons() {
         : state.screen === "preview" && state.preview
           ? "Send"
           : state.screen === "inbox" ? "Exit" : "Back");
-  setText(el.menuButton, "Hold menu");
-  setText(el.wear, state.worn === false ? "Put on" : "Take off");
+  setText(word(el.menuButton), "Hold menu");
+  setText(word(el.wear), state.worn === false ? "Put on" : "Take off");
   el.wear.hidden = DEVICE_BUILD;
   el.up.disabled = ifInboxEmpty();
   el.down.disabled = ifInboxEmpty();
@@ -232,8 +289,63 @@ function updatePhone() {
   setText(el.phoneVersion, `App ${APP_VERSION}`);
   const sample = state.workspace === "sample";
   el.resetSample.disabled = !sample || resetInFlight || state.sending;
-  setText(el.resetSample, resetInFlight ? "Resetting..." : "Reset sample workspace");
+  setText(el.resetLabel, resetInFlight ? "Resetting..." : "Reset sample workspace");
   el.resetNote.hidden = sample;
+  el.conn.replaceChildren(iconNode(connectionIcon(state), 22, undefined, status));
+  // The switch only exists where there are glasses to draw on. Words are always the fallback.
+  const icons = hardware?.iconsOn() ?? false;
+  el.iconsButton.hidden = !hardware;
+  el.iconsButton.setAttribute("aria-pressed", String(icons));
+  setText(el.iconsLabel, icons ? "Words only" : "Show icons");
+  updateSources();
+}
+
+/** Service tiles: the service's own app icon, its name, how many items are waiting, how many need you. */
+const SOURCE_TILES: AppId[] = ["t3", "gmail", "notion"];
+
+function waitingWords(count: number, need: number): string {
+  return need > 0 ? `${need} ${need === 1 ? "needs" : "need"} you` : `${count} waiting`;
+}
+
+function updateSources() {
+  const items = state.inbox.filter((item) => item.kind !== "catch-up");
+  el.sources.replaceChildren();
+  for (const app of SOURCE_TILES) {
+    const mine = items.filter((item) => (item.app ?? "t3") === app);
+    const need = mine.reduce((sum, item) => sum + (item.needsYou ?? 0), 0);
+    const tile = document.createElement("li");
+    tile.className = "src";
+    tile.dataset.app = app;
+    tile.dataset.lit = String(mine.length > 0);
+    tile.style.setProperty("--service", APP_COLOR[app]);
+    tile.title = `${APP_NAME[app]}: ${mine.length} waiting${need > 0 ? `, ${need} need you` : ""}`;
+    tile.append(
+      appTileNode(app, 44),
+      el_("span", "name", APP_NAME[app]),
+      el_("span", need > 0 ? "need" : "count", mine.length > 0 ? waitingWords(mine.length, need) : "nothing waiting"),
+    );
+    el.sources.append(tile);
+  }
+
+  // Projects with something waiting, most urgent first. Gmail and Notion are sources, not projects.
+  const byProject = new Map<string, { app: AppId; count: number; need: number }>();
+  for (const item of items) {
+    if (!item.project || !projectNode(item.project)) continue;
+    const entry = byProject.get(item.project) ?? { app: item.app ?? "t3", count: 0, need: 0 };
+    entry.count += 1;
+    entry.need += item.needsYou ?? 0;
+    byProject.set(item.project, entry);
+  }
+  el.projects.replaceChildren();
+  [...byProject.entries()].sort((a, b) => b[1].need - a[1].need || b[1].count - a[1].count).forEach(([project, entry]) => {
+    const row = document.createElement("li");
+    row.title = `${project}: ${entry.count} waiting${entry.need > 0 ? `, ${entry.need} need you` : ""}`;
+    const tile = projectNode(project, 28);
+    if (tile) row.append(tile);
+    row.append(el_("span", "name", project), el_("span", entry.need > 0 ? "need" : "count", waitingWords(entry.count, entry.need)));
+    el.projects.append(row);
+  });
+  el.projectsCard.hidden = byProject.size === 0;
 }
 
 function deskAvailable(): boolean {
@@ -362,6 +474,11 @@ function maybePersist(previous: State, next: State) {
 function scheduleClock() {
   clearTimeout(clockTimer);
   const now = Date.now();
+  if (state.screen === "reader" && state.reading?.reader.playing && state.reading.reader.nextAt !== null) {
+    const due=state.reading.reader.nextAt;
+    clockTimer=setTimeout(()=>{state=tickReading(state,Date.now());render();},Math.max(50,due-now));
+    return;
+  }
   if (state.recordingStartedAt !== null) {
     const delay = recordingTickDelay(now, state.recordingStartedAt);
     if (delay <= 0) {
@@ -420,6 +537,9 @@ function handleInput(input: Input) {
     // cancel the pending 260 ms tap so it cannot fire under the overlay.
     clearTimeout(tapTimer);
     tapTimer = undefined;
+    const wasPlaying = state.reading?.reader.playing;
+    state = pauseReading(state);
+    if (wasPlaying) render();
     console.info(`[pinpoint] hold ${input.phase}`);
     return;
   }
@@ -430,6 +550,7 @@ function handleInput(input: Input) {
     return;
   }
   if (input.kind === "exit") {
+    state=pauseReading(state);
     console.info(`[pinpoint] exit reason=${input.reason} abnormal=${input.abnormal}`);
     clearTimeout(tapTimer);
     tapTimer = undefined;
@@ -439,6 +560,7 @@ function handleInput(input: Input) {
     return;
   }
   if (input.kind === "surface") {
+    state=pauseReading(state);
     // Opening or closing the menu or the exit dialog also delivers a foreground
     // event; a queued tap must not land under that overlay.
     clearTimeout(tapTimer);
@@ -708,6 +830,7 @@ async function openThreadItem(item: InboxItem) {
       }
       const before = state;
       state = openDeck(state, result);
+      if ((state.screen === "review" || state.screen === "options") && (params.get("workday") === "1" || params.get("readfirst") === "1")) state = startReading(state);
       maybePersist(before, state);
       render();
       console.info(`[pinpoint] screen=review thread=${result.threadId} focus=${state.focus + 1} points=${result.points.length}`);
@@ -1055,10 +1178,31 @@ async function readOnPhone() {
   render();
 }
 
+/** Switch the glasses between the icon layer and words only; remembered for next time. */
+async function toggleIcons() {
+  if (!hardware) return;
+  const on = !hardware.iconsOn();
+  await setIconsPreference(on);
+  await hardware.setIcons(on);
+  state = setFlash(state, hardware.iconsOn() ? "Icons on" : "Words only", Date.now(), 2_500);
+  render();
+}
+
 async function handleMenu(id: number) {
   const now = Date.now();
   if (now - lastMenuAt < 300) return;
   lastMenuAt = now;
+  if (state.screen === "reader") {
+    if (id>=MENU.readPoint && id<MENU.readPoint+100) state=reviewReadingPoint(state,id-MENU.readPoint);
+    else if (id===MENU.readRestart) state=startReading(state,true);
+    else if ([MENU.readSlow,MENU.readNormal,MENU.readFast].includes(id as 16|17|18) && state.reading) state={...state,reading:{...state.reading,reader:readerSetSpeed(state.reading.reader,id===MENU.readSlow?120:id===MENU.readFast?180:150,now)}};
+    render();return;
+  }
+  if (id===MENU.read && state.deck) {state=startReading(state);render();return;}
+  if (id === MENU.icons) {
+    await toggleIcons();
+    return;
+  }
   if (id === MENU.reset) {
     await resetSampleWorkspace();
     return;
@@ -1213,6 +1357,7 @@ el.menuButton.addEventListener("click", () => {
 });
 el.resetSample.addEventListener("click", () => { void resetSampleWorkspace(); });
 el.retry.addEventListener("click", () => { void loadInbox(false); });
+el.iconsButton.addEventListener("click", () => { void toggleIcons(); });
 el.deskForm.addEventListener("submit", (event) => {
   event.preventDefault();
   void connectDesk();
@@ -1221,17 +1366,22 @@ el.unpairDesk.addEventListener("click", () => { void disconnectDesk(); });
 
 // SDK hosts report FOREGROUND_ENTER/EXIT; browsers and other hosts get this.
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") stopRecordingForBackground();
+  if (document.visibilityState === "hidden") { state=pauseReading(state); stopRecordingForBackground(); render(); }
   else onForeground();
 });
 
 function renderMenu() {
-  const page = pageFor(state, Date.now());
+  const wasPlaying = state.reading?.reader.playing;
+  state = pauseReading(state);
+  if (wasPlaying) render();
+  const page = livePage();
   el.menuItems.replaceChildren();
   for (const item of page.menu) {
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = item.label;
+    const icon = MENU_ICON[item.id];
+    if (icon) button.append(iconNode(icon, 16));
+    button.append(document.createTextNode(item.label));
     button.addEventListener("click", () => {
       el.menu.hidden = true;
       void handleMenu(item.id);
@@ -1245,26 +1395,66 @@ function renderMenu() {
   }
 }
 
+/** The shortcuts that are hold-menu entries: Gmail's e, c and /, and refresh. Only fire when the screen offers them. */
+function runShortcut(shortcut: "agree" | "ask" | "newTask" | "refresh") {
+  const id = { agree: MENU.agree, ask: MENU.ask, newTask: MENU.newTask, refresh: MENU.refresh }[shortcut];
+  if (livePage().menu.some((entry) => entry.id === id)) void handleMenu(id);
+}
+
+// One key map for every surface (shared/controls.ts): j/k and the arrows move, Enter/o open, Esc/u/Backspace
+// go back, h/m hold, e agrees, c starts a task, / asks, r refreshes.
 window.addEventListener("keydown", (event) => {
-  if (event.target instanceof HTMLButtonElement) return;
-  if (event.key === "ArrowUp") emit("up");
-  else if (event.key === "ArrowDown") emit("down");
-  else if (event.key === "Enter") emit("tap");
-  else if (event.key === "Escape" || event.key === "Backspace") emit("double");
-  else if (event.key === "w" || event.key === "W") simulateWear(state.worn === false);
-  else return;
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  const target = event.target;
+  // A focused button keeps its own Enter; typing in a field is never a shortcut.
+  if (target instanceof HTMLButtonElement || target instanceof HTMLInputElement
+    || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return;
+  if (event.key === "w" || event.key === "W") {
+    simulateWear(state.worn === false);
+    event.preventDefault();
+    return;
+  }
+  const action = keyAction(event.key);
+  if (!action) return;
+  if (action.kind === "shortcut") runShortcut(action.shortcut);
+  else if (action.gesture === "hold") {
+    el.menu.hidden = !el.menu.hidden;
+    if (!el.menu.hidden) renderMenu();
+  } else emit(action.gesture);
   event.preventDefault();
 });
+
+/** Static icons in the page markup: `<span class="ico" data-icon="tap">`. */
+function hydrateIcons() {
+  document.querySelectorAll<HTMLElement>("[data-icon]").forEach((node) => {
+    const id = node.dataset.icon ?? "";
+    if (isIconId(id)) node.innerHTML = iconSvg(id as IconId, node.closest(".gestures") && !node.closest(".does") ? 30 : 20);
+  });
+  el.keys.replaceChildren();
+  for (const entry of SHORTCUT_LEGEND) {
+    const item = document.createElement("li");
+    item.title = entry.name;
+    item.setAttribute("aria-label", `${entry.key}: ${entry.name}`);
+    const key = document.createElement("kbd");
+    key.textContent = entry.key;
+    const name = document.createElement("span");
+    name.textContent = entry.name;
+    item.append(key, iconNode(entry.icon, 16, "cool"), name);
+    el.keys.append(item);
+  }
+}
+hydrateIcons();
 
 render();
 
 if (DEVICE_BUILD) el.modeLink.hidden = true;
 
-void connectEven(
-  () => pageFor(state, Date.now()),
+void getIconsPreference().then((icons) => connectEven(
+  livePage,
   handleInput,
   (message) => setText(el.host, message),
-).then((connected) => {
+  { icons, rasterize: rasterizeImage },
+)).then((connected) => {
   hardware = connected;
   render();
 }).catch((error) => {

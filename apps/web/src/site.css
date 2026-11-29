@@ -564,6 +564,9 @@ section.statement, section.everyone, section.device { padding: clamp(80px, 12vw,
   font-size: 13px;
 }
 .hold-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   text-align: left;
   padding: 9px 12px;
   border-radius: 8px;
@@ -883,3 +886,14 @@ section.statement, section.everyone, section.device { padding: clamp(80px, 12vw,
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Icons: the same set as the glasses and the phone page. */
+.ico { display: inline-flex; flex: none; line-height: 0; vertical-align: -4px; }
+.ico svg { display: block; }
+.works-line .ico { margin-right: 7px; color: var(--ink-soft); }
+.works-line .works-rest .ico { margin-left: 4px; }
+.receipt-head .eyebrow, .receipt-head #receipt-where { display: inline-flex; align-items: center; gap: 8px; }
+.hold-menu .ico { color: inherit; }
+.apptile-wrap { display: inline-flex; line-height: 0; vertical-align: middle; }
+.apptile { display: block; border-radius: 22%; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14); }
+.works-line .ico .apptile { width: 22px; height: 22px; }

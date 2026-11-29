@@ -31,6 +31,12 @@ try {
     }
   }
   assert.match(await phone.locator("#glasses-head").textContent(), /Pinpoint · 5 need you · 2 working · 5 done today[\s\S]*demo data/);
+  // The phone page: each service as its own app icon with its name and what is waiting, one row per project.
+  assert.deepEqual(await phone.locator("#sources .src").evaluateAll((nodes) => nodes.map((node) => node.dataset.app)), ["t3", "gmail", "notion"]);
+  assert.equal(await phone.locator("#sources .src svg.apptile").count(), 3, "each service is drawn as its own app icon");
+  assert.match(await phone.locator("#sources").innerText(), /T3 Code[\s\S]*Gmail[\s\S]*Notion/);
+  assert.match(await phone.locator("#sources").innerText(), /needs? you/);
+  assert.ok(await phone.locator("#projects .pj").count() >= 2, "project monograms");
   assert.equal(await phone.locator("#btn-reset-sample").isDisabled(), true);
   assert.match(await phone.locator("#phone-status").innerText(), /Demo data/);
   assert.match(await phone.locator(".gestures").innerText(), /Scroll[\s\S]*Tap[\s\S]*Double-tap[\s\S]*Hold/);
@@ -52,6 +58,8 @@ try {
   const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
   page.setDefaultTimeout(10_000);
   await page.addInitScript(() => {
+    // This scenario checks the words-only layout, which is also the fallback when images are off.
+    window.localStorage.setItem("pinpoint.icons", "off");
     window.__bridgeCalls = [];
     window.flutter_inappwebview = {
       callHandler: async (handler, raw) => {
@@ -70,12 +78,16 @@ try {
     call.method === "rebuildPageContainer" && (call.data.listObject?.length ?? 0) > 0));
   assert.match(await page.locator("#glasses-head").textContent(), /Pinpoint · 5 need you · 2 working · 5 done today/);
   const inboxRows = await page.evaluate(() =>
-    [...document.querySelectorAll("#glasses-list li")].map((node) => node.textContent ?? ""));
-  assert.match(inboxRows[0] ?? "", /^Agent {2}flight-price {2}question · 1 needs you/, "the question sorts first");
-  assert.match(inboxRows[1] ?? "", /^Agent {2}login-fix/);
-  assert.match(inboxRows[3] ?? "", /^Notion {2}launch-post {2}7 points · 1 needs you/);
-  assert.match(inboxRows[4] ?? "", /^Mail {2}Re: lease renewal {2}6 lines · 1 needs you/, "the server's own summary");
-  assert.match(inboxRows[5] ?? "", /^Agent {2}Since you looked {2}3 updates · 1 needs you/, "the catch-up row sits last");
+    [...document.querySelectorAll("#glasses-list li")].map((node) => ({
+      title: node.querySelector(".title")?.textContent ?? "",
+      label: node.querySelector(".label")?.textContent ?? "",
+      service: node.querySelector(".service")?.getAttribute("aria-label") ?? "",
+    })));
+  assert.deepEqual(inboxRows[0], { title: "flight-price", label: "question · 1 needs you", service: "T3 Code" }, "the question sorts first");
+  assert.deepEqual(inboxRows[1], { title: "login-fix", label: "7 steps · 1 needs you", service: "T3 Code" });
+  assert.deepEqual(inboxRows[3], { title: "launch-post", label: "7 points · 1 needs you", service: "Notion" });
+  assert.deepEqual(inboxRows[4], { title: "Re: lease renewal", label: "6 lines · 1 needs you", service: "Gmail" }, "the server's own summary");
+  assert.deepEqual(inboxRows[5], { title: "Since you looked", label: "3 updates · 1 needs you", service: "" }, "the catch-up row sits last");
   await page.locator("#developer-controls").evaluate((node) => { node.open = true; });
 
   const emit = (type, jsonData) => page.evaluate(({ type, jsonData }) => window._listenEvenAppMessage({
@@ -96,7 +108,7 @@ try {
   assert.ok(listRebuild, "the inbox list was rebuilt after boot");
   assert.equal(listRebuild.data.textObject.filter((box) => box.isEventCapture === 1).length, 0);
   assert.equal(listRebuild.data.listObject.filter((box) => box.isEventCapture === 1).length, 1);
-  assert.deepEqual(listRebuild.data.menuObject.menuItems.map((item) => item.itemName), ["New task", "Refresh"], "a question row has no Agree & send");
+  assert.deepEqual(listRebuild.data.menuObject.menuItems.map((item) => item.itemName), ["New task", "Refresh", "Show icons"], "a question row has no Agree & send; words mode offers the icons switch");
 
   await page.evaluate(() => document.querySelectorAll("#glasses-list li")[1]?.click());
   await waitText("#glasses-head", "login-fix");
@@ -106,11 +118,14 @@ try {
   assert.match(await page.locator("#glasses-rows").textContent(), /\+6 routine · agreed/);
   assert.match(await page.locator("#glasses-pane").textContent(), /Why: \S/);
   assert.match(await page.locator("#glasses-head").textContent(), /login-fix · 1 needs you/);
+  assert.match(await page.locator("#glasses-rows .row .label").first().textContent(), /^CHECK$/, "the flag sits beside the word CHECK");
+  assert.equal(await page.locator("#glasses-rows .row .cue svg").count(), 3, "every row has its state icon");
   assert.doesNotMatch(await page.locator("#glasses-head").textContent(), /objection/);
 
   const review = (await calls()).filter(({ method }) => method === "rebuildPageContainer").at(-1);
   assert.equal(review.data.containerTotalNum, 7);
-  assert.equal(review.data.menuObject.menuItems.length, 5);
+  assert.equal(review.data.menuObject.menuItems.length, 6);
+  assert.ok(review.data.menuObject.menuItems.some(item => item.itemName === "Read output"));
   assert.equal(review.data.menuObject.menuItems[0].itemName, "Ask", "Ask is the first hold-menu item");
   const reviewRows = review.data.textObject.filter((box) => box.containerName.startsWith("row"));
   assert.equal(reviewRows.length, 3);
@@ -138,7 +153,7 @@ try {
   // Tap starts the 5 s undo countdown; no preview screen and no second tap.
   await emit("sysEvent", { eventSource: 1 });
   await waitText("#glasses-pane", "Sending in 5 · Tap to undo");
-  assert.match(await page.locator("#glasses-footer").textContent(), /Tap: undo/);
+  assert.equal(await page.locator('#glasses-footer [aria-label="Tap: Undo"]').count(), 1, "the footer is a pictogram");
   await waitText("#glasses-pane", "Review delivered to login-fix");
   await page.waitForFunction(() => document.querySelector("#glasses-list")?.children.length === 5, undefined, { timeout: 8_000 });
   assert.match(await page.locator("#glasses-head").textContent(), /4 need you · 2 working · 6 done today/);
@@ -158,7 +173,57 @@ try {
   assert.equal(exit.data.exitMode, 1);
 
   await page.close();
-  console.log("Pinpoint browser preview and SDK transport checks passed (320-1440px, app tags, flagged start, voice, countdown, receipt, exit mode 1).");
+
+  // The icon layer, through the same pinned SDK: images are created, drawn as PNGs, and sent once.
+  const icons = await browser.newPage({ viewport: { width: 390, height: 900 } });
+  icons.setDefaultTimeout(10_000);
+  await icons.addInitScript(() => {
+    window.__bridgeCalls = [];
+    window.flutter_inappwebview = {
+      callHandler: async (handler, raw) => {
+        const message = JSON.parse(raw);
+        window.__bridgeCalls.push({ handler, ...message });
+        if (message.method === "createStartUpPageContainer") return 0;
+        if (message.method === "updateImageRawData") return 0;
+        return true;
+      },
+    };
+  });
+  await icons.goto(`${base}?mock=1`);
+  await icons.waitForFunction(() => window.__bridgeCalls.some((call) => call.method === "updateImageRawData"));
+  await icons.waitForFunction(() => document.querySelector("#glasses-list")?.children.length === 6);
+  const iconCalls = await icons.evaluate(() => window.__bridgeCalls);
+  const iconRebuild = iconCalls.filter(({ method, data }) => method === "rebuildPageContainer" && (data.imageObject?.length ?? 0) > 0).at(-1);
+  assert.ok(iconRebuild, "the inbox is rebuilt with image containers");
+  assert.deepEqual(iconRebuild.data.imageObject.map((box) => box.containerName).sort(), ["ico-lead", "ico-more", "ico-rows"]);
+  assert.ok(iconRebuild.data.textObject.some((box) => /^Tap: open/.test(box.content)), "the footer is still words");
+  assert.ok(iconRebuild.data.textObject.some((box) => /question · 1 needs you/.test(box.content)), "and so is what each row needs");
+  assert.equal(iconRebuild.data.listObject?.length ?? 0, 0, "icon mode draws its own rows");
+  assert.ok(iconRebuild.data.containerTotalNum <= 12 && iconRebuild.data.textObject.length <= 8);
+  for (const box of iconRebuild.data.imageObject) {
+    assert.ok(box.width >= 20 && box.width <= 288 && box.height >= 20 && box.height <= 144, `${box.containerName} size`);
+  }
+  const sent = iconCalls.filter(({ method }) => method === "updateImageRawData");
+  const names = sent.map((call) => call.data.containerName);
+  assert.equal(new Set(names).size, names.length, "each image is sent once");
+  for (const call of sent) {
+    const bytes = typeof call.data.imageData === "string" ? Buffer.from(call.data.imageData, "base64") : Buffer.from(call.data.imageData);
+    assert.equal(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", `${call.data.containerName} is a PNG`);
+  }
+  assert.ok(iconRebuild.data.menuObject.menuItems.some((item) => item.itemName === "Words only"), "the hold menu can switch back to words");
+  assert.match(await icons.locator("#host-status").textContent(), /Glasses connected/);
+
+  // The phone page has the same switch: one tap and the glasses are back to words, remembered for next time.
+  await icons.waitForFunction(() => !document.querySelector("#btn-icons").hidden);
+  assert.equal(await icons.locator("#icons-label").textContent(), "Words only");
+  const before = (await icons.evaluate(() => window.__bridgeCalls)).length;
+  await icons.locator("#btn-icons").click();
+  await icons.waitForFunction((count) => window.__bridgeCalls.slice(count).some((call) =>
+    call.method === "rebuildPageContainer" && (call.data.imageObject?.length ?? 0) === 0 && (call.data.listObject?.length ?? 0) > 0), before);
+  assert.equal(await icons.locator("#icons-label").textContent(), "Show icons");
+  assert.equal(await icons.evaluate(() => window.localStorage.getItem("pinpoint.icons")), "off");
+  await icons.close();
+  console.log("Pinpoint browser preview and SDK transport checks passed (320-1440px, phone page with real app icons, flagged start, voice, countdown, receipt, exit mode 1, icon layer images).");
 } finally {
   await browser?.close();
   await app.close();

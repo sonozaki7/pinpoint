@@ -2,7 +2,7 @@
   "package_id": "com.sonozaki7.pinpoint",
   "edition": "202601",
   "name": "Pinpoint",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "min_sdk_version": "0.0.16",
   "entrypoint": "index.html",
   "permissions": [
@@ -20,5 +20,7 @@
       "desc": "Records a short voice note about the line you're looking at. Audio is transcribed, then discarded."
     }
   ],
-  "supported_languages": ["en"]
+  "supported_languages": [
+    "en"
+  ]
 }

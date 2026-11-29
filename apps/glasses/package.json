@@ -1,6 +1,6 @@
 {
   "name": "pinpoint",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,7 +10,7 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
     "test": "tsx --test test/*.test.ts",
-    "test:ui": "node scripts/check-ui.mjs",
+    "test:ui": "node scripts/check-ui.mjs && node scripts/check-reader-ui.mjs",
     "pack": "npm run build:device && evenhub pack app.json dist-even --sdk-ver 0.0.16 -o pinpoint.ehpk",
     "icon": "node scripts/make-icon.mjs",
     "simulator": "node node_modules/@evenrealities/evenhub-simulator/bin/index.js",

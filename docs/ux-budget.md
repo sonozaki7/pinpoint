@@ -6,7 +6,7 @@ Gestures: **scroll** (ring swipe), **tap**, **double-tap** (back), **hold** (men
 
 ## Rules
 
-1. **Start where it matters.** Opening an item puts the cursor on the first line Pinpoint flagged (CHECK). A question opens straight on its answer options, with the recommended one focused. With no flags, the cursor starts on line 1.
+1. **Start where it matters.** Opening an item puts the cursor on the first line Pinpoint flagged (the flag icon, CHECK in words). A question opens straight on its answer options, with the recommended one focused. With no flags, the cursor starts on line 1.
 2. **Move on by yourself.** After a note or an answer, the cursor jumps to the next flagged line, or to Send if none is left. After sending, Pinpoint returns to the inbox with the cursor on the next item that needs you. The user never scrolls to find Send.
 3. **Never confirm what you've already seen.** No preview screens and no second review passes. A send is confirmed by a 5-second "Sending… tap to undo" countdown, not by another tap.
 4. **Your words, applied exactly, shown in place.** A spoken fix to a draft sentence shows the new sentence on the same screen at once ("Now: …").
@@ -14,6 +14,8 @@ Gestures: **scroll** (ring swipe), **tap**, **double-tap** (back), **hold** (men
 6. **One obvious next action per screen,** written in words in the footer.
 7. **The phone is never required.** It is only the optional escape hatch (Read on phone).
 8. **No silent waits.** Anything over 1 s shows "Working…"; a page still being prepared shows as "preparing" in the inbox so the user can handle another item.
+9. **Icons say who and where; words say what (owner rule, 2026-11-28).** The service is drawn as its own mark (T3 Code, Gmail, Notion, Telegram), the project as a lettered tile, and a line's state as an icon beside the word that names it. Numbers, summaries, labels and the footer stay words: an icon that nobody has learned (a flag, a clock, a hold ring) is not a meaning. The first version replaced those words with icons and was not readable; a real mark is recognised, an invented symbol is not.
+10. **One control structure.** A coding-agent thread, a Gmail draft and a Notion page share the same gestures, hold menu, pictograms and keys (`shared/controls.ts`): `j`/`k` move, `Enter` opens, `Esc`/`u` go back, `e` agrees, `c` starts a task, `/` asks. Only the Send destination's icon differs. Per-line control is unchanged: every point still takes its own note.
 
 ## Budgets (from opening the item to done)
 

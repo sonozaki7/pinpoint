@@ -285,7 +285,8 @@ export class SampleDeviceWorkspace implements DeviceWorkspace {
   }
 
   getDeck(threadId: string): Deck {
-    return publicDeck(this.require(threadId).deck);
+    const entry = this.require(threadId);
+    return publicDeck(entry.deck, entry.source);
   }
 
   sourceForThread(threadId: string): AttentionSource {

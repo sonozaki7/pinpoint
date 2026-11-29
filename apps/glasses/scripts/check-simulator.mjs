@@ -103,8 +103,12 @@ async function input(action) {
   await request("/api/input", { action });
 }
 
-/** Rows sit at y=38, 67, 96 and 125, 28 px tall; the simulator stores text brightness in alpha. */
-const ROW_BANDS = [0, 1, 2, 3].map((index) => ({ x: 18, y: 38 + index * 29, width: 540, height: 28 }));
+/**
+ * Rows sit at y=38, 67, 96 and 125, 28 px tall; the simulator stores text brightness in alpha. The bands start
+ * at x=48, past the cursor and the icon gutter (full-brightness icons sit at x=16..44 in the icon layout), so
+ * they measure the row's words only, in both layouts.
+ */
+const ROW_BANDS = [0, 1, 2, 3].map((index) => ({ x: 48, y: 38 + index * 29, width: 510, height: 28 }));
 
 function assertFocusedBrightness(raw, focusRow, name) {
   const peaks = ROW_BANDS.map((band) => maxAlphaIn(raw, band));

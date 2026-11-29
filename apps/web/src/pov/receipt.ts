@@ -1,4 +1,5 @@
 import type { AppId } from "../../../../shared/contract";
+import { appTileNode } from "../../../glasses/src/iconhtml";
 
 export interface SentNote {
   quote: string;
@@ -80,7 +81,8 @@ export function renderReceipt(
 ): void {
   const { where, title, body, foot } = parts;
   body.replaceChildren();
-  where.textContent = sent.destination;
+  const mark = appTileNode(sent.kind === "task" ? "t3" : sent.app, 22);
+  where.replaceChildren(mark, document.createTextNode(sent.destination));
   title.textContent = "Sent";
 
   if (sent.kind === "task") {

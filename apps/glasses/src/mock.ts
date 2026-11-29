@@ -1,3 +1,4 @@
+import { WORKDAY_FIXTURES, WORKDAY_NOTES, WORKDAY_QUESTIONS, WORKDAY_RESULTS } from "../../../shared/workday-demo";
 import type {
   AgentStatus, AppId, AskResult, Deck, EditResult, Health, InboxItem, Note, PreviewResult, Receipt,
   ReviewDraft, SendResult, TaskResult,
@@ -205,7 +206,7 @@ export function createPersonaDecks(persona: SamplePersona = DEFAULT_PERSONA): De
 
 function fixtureFor(threadId: string, persona: SamplePersona = DEFAULT_PERSONA): Fixture | undefined {
   if (threadId === CATCH_UP_THREAD_ID) return catchUpFixture(persona);
-  return ALL_FIXTURES.find((entry) => entry.thread.threadId === threadId);
+  return [...ALL_FIXTURES, ...WORKDAY_FIXTURES].find((entry) => entry.thread.threadId === threadId);
 }
 
 export function composeReview(deck: Deck, notes: readonly Note[]): PreviewResult {
@@ -260,6 +261,7 @@ export class MockPinpointApi implements PinpointApi {
   private resolved = new Set<string>();
   private readonly extended: boolean;
   private readonly sample: boolean;
+  private readonly workday: boolean;
   private persona: SamplePersona;
   private doneToday: number;
   private tasks = 0;
@@ -268,7 +270,8 @@ export class MockPinpointApi implements PinpointApi {
    * `extended` is the ?mock=1 showcase: the mixed story with a status line and "Since you looked".
    * `sample` also reports the cloud sample workspace, so the sample-only menu entries show.
    */
-  constructor(options: { extended?: boolean; persona?: SamplePersona; sample?: boolean } = {}) {
+  constructor(options: { extended?: boolean; persona?: SamplePersona; sample?: boolean; workday?: boolean } = {}) {
+    this.workday = options.workday ?? false;
     this.extended = options.extended ?? false;
     this.sample = options.sample ?? false;
     this.persona = options.persona ?? DEFAULT_PERSONA;
@@ -278,12 +281,12 @@ export class MockPinpointApi implements PinpointApi {
   }
 
   private freshInbox(): InboxItem[] {
-    return this.extended ? createPersonaInbox(this.persona) : createDemoInbox();
+    return this.workday ? inboxFor(WORKDAY_FIXTURES) : this.extended ? createPersonaInbox(this.persona) : createDemoInbox();
   }
 
   private freshDecks(): Map<string, Deck> {
     return new Map(
-      (this.extended ? createPersonaDecks(this.persona) : createDemoDecks()).map((deck) => [deck.threadId, deck]),
+      (this.workday ? WORKDAY_FIXTURES.map(f=>({...f.deck,sourceText:f.source.text})) : this.extended ? createPersonaDecks(this.persona) : createDemoDecks()).map((deck) => [deck.threadId, {...deck, sourceText: fixtureFor(deck.threadId, this.persona)?.source.text}]),
     );
   }
 
@@ -403,6 +406,7 @@ export class MockPinpointApi implements PinpointApi {
     const notes = this.drafts.get(threadId)?.notes.length ?? 0;
     const app = item?.app ?? "t3";
     this.resolved.add(threadId);
+    const workdayDraft = this.workday ? this.drafts.get(threadId) : undefined;
     this.drafts.delete(threadId);
     if (item?.kind === "catch-up") {
       return Promise.resolve({
@@ -412,6 +416,23 @@ export class MockPinpointApi implements PinpointApi {
       });
     }
     this.doneToday += 1;
+    if (this.workday) {
+      // These are explicitly simulated local receipts, never provider acceptance.
+      if (app === "t3" && threadId === "retry-policy") {
+        const chosen = workdayDraft?.notes.find(n => n.pointId === "p5" && n.verdict === "answer")?.option;
+        if (chosen) {
+          const text = chosen === "After client acceptance"
+            ? WORKDAY_RESULTS["retry-policy"]!.after!
+            : `I will use the selected rollout option: ${chosen}.`;
+          const source = `Sample agent response\n\n${text}\n\nThis is a simulated continuation. Nothing has been deployed.`;
+          const id = "retry-policy-followup";
+          const follow: Deck = {threadId:id,sourceMessageId:"sample-rollout-followup-v1",title:"Sample: rollout response",attention:"report",headline:"Read the agent's next step",createdAt:new Date().toISOString(),splitter:"fixture",sourceText:source,points:[{id:"p1",index:1,kind:"claim",glance:"Rollout choice applied in sample",quote:text}]};
+          this.decks.set(id,follow);
+          this.inboxItems.push({threadId:id,title:follow.title,project:"Aster pilot",app:"t3",attention:"report",summary:"Sample agent reply",deckReady:true,pointCount:1,draftNotes:0,updatedAt:follow.createdAt});
+        }
+      }
+      return Promise.resolve({ok:true,delivered:"demo-log",receipt:{lines:[{app,text:app==="gmail"?"Sample draft only. Nothing emailed.":app==="notion"?"Sample comment. No page rewritten.":"Sample answer. Nothing deployed.",ok:true}]}});
+    }
     return Promise.resolve({
       ok: true,
       delivered: app === "gmail" ? "gmail" : app === "notion" ? "notion" : "demo-log",
@@ -428,11 +449,11 @@ export class MockPinpointApi implements PinpointApi {
     if (purpose === "task") return Promise.resolve({ text: MOCK_TASK_REQUEST });
     if (purpose === "ask") {
       return Promise.resolve({
-        text: (context ? MOCK_QUESTIONS[context.threadId] : undefined) ?? "What is this about?",
+        text: (context ? WORKDAY_QUESTIONS[context.threadId] ?? MOCK_QUESTIONS[context.threadId] : undefined) ?? "What is this about?",
       });
     }
     if (context?.pointId) {
-      const known = TRANSCRIPTS.find((entry) =>
+      const known = [...TRANSCRIPTS, ...WORKDAY_NOTES].find((entry) =>
         entry.threadId === context.threadId && entry.pointId === context.pointId);
       if (known) return Promise.resolve({ text: known.text });
     }

@@ -1,6 +1,9 @@
+import { readingPoints } from "./reading-flow";
+import { readerPage } from "./reader";
 import {
   APP_TAG, type AgentStatus, type AppId, type InboxItem, type Point,
 } from "../../../shared/contract";
+import { APP_ICON, type IconId } from "../../../shared/icons";
 import {
   countdownLeft, countNotes, focusedPoint, isCatchUp, needsYou, noteFor, REVIEW_ROWS,
   routineGroupFocused, routineGroupVisible, SAMPLE_PERSONAS, type AskNotice, type SamplePersona,
@@ -10,6 +13,10 @@ import {
   HEADER_MAX_PX, LIST_ITEM_MAX_PX, LIST_MAX_CHARS, PANE_MAX_PX, PREVIEW_MAX_PX,
   ROW_MAX_CHARS, ROW_MAX_PX, pxTruncate, textWidth, wrapText,
 } from "./textfit";
+import {
+  connectionIcon, cuesFromFooter, inboxItemVisual, inboxWindow, pointCue,
+  type Lead, type PageVisual, type RowVisual,
+} from "./visual";
 
 /** The separator between two ideas on one line. Present in the G2 font (U+00B7). */
 export const DOT = " · ";
@@ -42,6 +49,8 @@ export interface PageModel {
   pane?: string;
   footer: string;
   menu: MenuEntry[];
+  /** The same screen as icons: row cues, header lead, counters, gesture pictograms. Words above stay as the fallback. */
+  visual?: PageVisual;
 }
 
 const REPLACEMENTS: Record<string, string> = {
@@ -202,9 +211,9 @@ export function pointBrightness(point: Point, state: State, focused: boolean): n
 }
 
 /** `> 4 Sign out every customer once ... CHECK` — one idea, words at the end. */
-export function pointRow(point: Point, state: State, focused = false): string {
+export function pointRow(point: Point, state: State, focused = false, maxPx = ROW_MAX_PX): string {
   const prefix = focused ? "> " : "   ";
-  return rightLabel(`${prefix}${point.index} ${toAscii(point.glance)}`, rowLabel(point, state));
+  return rightLabel(`${prefix}${point.index} ${toAscii(point.glance)}`, rowLabel(point, state), maxPx);
 }
 
 export interface RowSlot {
@@ -452,7 +461,33 @@ export const MENU = {
   everyday: 10,
   developer: 11,
   mixed: 12,
+  icons: 13,
+  read: 14,
+  readRestart: 15,
+  readSlow: 16,
+  readNormal: 17,
+  readFast: 18,
+  readPoint: 200,
 } as const;
+
+/** The icon for each hold-menu entry, for the surfaces that can draw one (the firmware menu is words only). */
+export const MENU_ICON: Record<number, IconId> = {
+  1: "send",
+  2: "phone",
+  3: "trash",
+  [MENU.refresh]: "retry",
+  [MENU.reset]: "reset",
+  [MENU.agree]: "checks",
+  [MENU.ask]: "ask",
+  [MENU.newTask]: "plus",
+  [MENU.markSeen]: "eye",
+  [MENU.everyday]: "sample",
+  [MENU.developer]: "sample",
+  [MENU.mixed]: "sample",
+  [MENU.icons]: "eye",
+  [MENU.read]: "eye",
+  [MENU.readRestart]: "retry",
+};
 
 const PERSONA_LABEL: Record<SamplePersona, string> = {
   everyday: "Everyday",
@@ -510,7 +545,7 @@ function reviewMenu(state: State): MenuEntry[] {
   }
   // Ask is the first thing on a review: a question saves scrolling the list.
   const entries = state.screen === "review" && state.deck
-    ? [{ id: MENU.ask, label: "Ask" }, ...REVIEW_MENU]
+    ? [{ id: MENU.ask, label: "Ask" }, { id: MENU.read, label: state.reading ? "Continue reading" : "Read output" }, ...REVIEW_MENU]
     : REVIEW_MENU;
   return state.workspace === "sample"
     ? [...entries, { id: 5, label: "Reset sample" }]
@@ -653,7 +688,15 @@ function previewLines(counts: { objections: number; answers: number; notes: numb
   return `${fitLine(summary, PREVIEW_MAX_PX, LIST_WIDTH)}\nDouble-tap to send`;
 }
 
-export function pageFor(state: State, now: number): PageModel {
+function textPageFor(state: State, now: number): PageModel {
+  if (state.screen === "reader" && state.reading) {
+    const view = state.reading;
+    const current = readerPage(view.reader);
+    const menu: MenuEntry[] = readingPoints(state).map(index => ({id: MENU.readPoint + index, label: `Review: ${asciiTruncate(state.deck!.points[index]?.glance ?? "Passage", 30)}`}));
+    menu.push({id:MENU.readRestart,label:"Read from start"},{id:MENU.readSlow,label:"Pace: slow 120 wpm"},{id:MENU.readNormal,label:"Pace: normal 150 wpm"},{id:MENU.readFast,label:"Pace: fast 180 wpm"});
+    return {kind:"reader",title:asciiTruncate(state.reviewTitle,34),subtitle:`${view.full ? "Original output" : "Quoted excerpts"}${DOT}${view.reader.pageIndex+1}/${view.reader.document.pages.length}${DOT}${view.reader.playing ? "Auto" : "Paused"}`,rows:[],pane:(current?.displayText ?? "No output").split("\n").map(line=>toAscii(line)).join("\n"),footer:asciiTruncate(view.reader.atEnd ? "End. Swipe: back · Hold: review" : `Tap: ${view.reader.playing ? "pause" : "play"} · Swipe: page · Hold: review`,56),menu};
+  }
+
   if (state.screen === "inbox") {
     const sample = state.workspace === "sample";
     const name = sample
@@ -824,4 +867,109 @@ export function pageFor(state: State, now: number): PageModel {
             : "Tap: retry",
     menu: reviewMenu(state),
   };
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Icon mode: the same screen with an icon beside the words that need one. Icons say who and where (the
+// service, the project, the connection) and mark a line's state next to its word. Every word stays.
+
+/** Pixel budgets when a gutter takes room beside the row. */
+export const ICON_ROW_PX = 508;
+export const ICON_LIST_PX = 456;
+
+/** One line: cursor + words, fitted by pixels. The cursor and its indent are both 15 px. */
+function bareLine(text: string, focused: boolean, maxPx: number): string {
+  return `${focused ? "> " : "   "}${fitLine(toAscii(text), maxPx - 16, ROW_WIDTH)}`;
+}
+
+/** Who the open screen is about: the source service and its project, or "news" for catch-up. */
+export function leadFor(state: State): Lead {
+  const id = state.reviewThreadId ?? state.pendingSend?.threadId ?? state.deck?.threadId ?? null;
+  const item = id ? state.inbox.find((entry) => entry.threadId === id) : undefined;
+  if (state.reviewKind === "catch-up" || item?.kind === "catch-up") return { icon: "news", tone: "cool" };
+  const app = state.reviewApp ?? state.pendingSend?.app ?? item?.app ?? "t3";
+  return { app, project: item?.project, tone: "hot" };
+}
+
+/** Footer words always; the cues are the same footer as gesture + verb pairs for roomier surfaces. */
+function footerOf(page: PageModel): Pick<PageVisual, "footerText" | "gestures"> {
+  return { footerText: page.footer, gestures: cuesFromFooter(page.footer) };
+}
+
+function inboxVisual(page: PageModel, state: State): PageVisual {
+  const total = state.inbox.length;
+  const win = inboxWindow(total, state.inboxFocus);
+  const rows: RowVisual[] = state.inbox.slice(win.start, win.end).map((item, offset) => {
+    const index = win.start + offset;
+    const focused = index === state.inboxFocus;
+    const info = inboxItemVisual(item);
+    const brightness = focused ? 4 : info.tone === "hot" ? 3 : info.tone === "cool" ? 2 : 1;
+    const label = toAscii(item.summary);
+    return {
+      lead: info.lead,
+      text: rightLabel(`${focused ? "> " : "   "}${toAscii(item.title)}`, label, ICON_LIST_PX),
+      title: toAscii(item.title),
+      label,
+      brightness,
+      more: offset === 0 && win.start > 0
+        ? "up"
+        : offset === win.end - win.start - 1 && win.end < total ? "down" : undefined,
+    };
+  });
+  return {
+    lead: { icon: connectionIcon(state), tone: state.offline ? "hot" : "cool" },
+    title: page.title,
+    subtitle: page.subtitle,
+    rows,
+    ...footerOf(page),
+  };
+}
+
+function reviewVisual(page: PageModel, state: State): PageVisual {
+  const slots = reviewSlots(state);
+  const rows: RowVisual[] = slots.map((slot, index) => {
+    const brightness = page.rows[index]?.brightness ?? 1;
+    if (slot.kind === "send") {
+      const title = sendRowLabel(state);
+      return {
+        cue: { icon: isCatchUp(state) ? "eye" : APP_ICON[reviewAppOf(state)], tone: "warm" },
+        text: bareLine(title, slot.focused, ICON_ROW_PX),
+        title,
+        brightness,
+      };
+    }
+    if (slot.kind === "routine") {
+      const title = `+${slot.count} routine${DOT}agreed`;
+      return {
+        cue: { icon: "checks", tone: "dim" },
+        text: bareLine(title, slot.focused, ICON_ROW_PX),
+        title,
+        brightness,
+      };
+    }
+    return {
+      cue: pointCue(slot.point, state),
+      text: pointRow(slot.point, state, slot.focused, ICON_ROW_PX),
+      title: `${slot.point.index} ${toAscii(slot.point.glance)}`,
+      label: rowLabel(slot.point, state) || undefined,
+      brightness,
+    };
+  });
+  return { lead: leadFor(state), title: page.title, rows, ...footerOf(page) };
+}
+
+function visualFor(page: PageModel, state: State): PageVisual {
+  if (page.kind === "inbox") return inboxVisual(page, state);
+  if (page.kind === "review") return reviewVisual(page, state);
+  const base = { rows: [] as RowVisual[], title: page.title, subtitle: page.subtitle, ...footerOf(page) };
+  if (page.kind === "task") return { ...base, lead: { app: "t3", tone: "hot" } };
+  if (page.kind === "receipt") return { ...base, lead: { icon: "answer", tone: "hot" } };
+  // options, countdown, preview: about the thread that is open
+  return { ...base, lead: leadFor(state) };
+}
+
+/** The page the glasses draw, with its icon description beside the words. */
+export function pageFor(state: State, now: number): PageModel {
+  const page = textPageFor(state, now);
+  return { ...page, visual: visualFor(page, state) };
 }
