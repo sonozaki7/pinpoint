@@ -2,7 +2,7 @@
   "package_id": "com.sonozaki7.pinpoint",
   "edition": "202601",
   "name": "Pinpoint",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "min_sdk_version": "0.0.16",
   "entrypoint": "index.html",
   "permissions": [
@@ -10,9 +10,7 @@
       "name": "network",
       "desc": "Loads your agents' threads and sends your review through Pinpoint Cloud (pinpoint-api.qolso.com).",
       "whitelist": [
-        "https://pinpoint-api.qolso.com",
-        "http://127.0.0.1:8787",
-        "http://127.0.0.1:8788"
+        "https://pinpoint-api.qolso.com"
       ]
     },
     {

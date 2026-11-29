@@ -31,7 +31,7 @@ Why both: the work comes from AI assistants (T3 Code, Notion, Gmail); Telegram i
 
 ## Special prize note: Best Telegram integration
 
-Telegram is an optional companion in a private group. It creates a topic for each review item and posts an alert card, the source text, review notes and receipts. Where Telegram accepts the quote, a note appears as a quote-reply; otherwise it appears as a regular reply. **Read on phone** brings the surrounding text to the group. Gmail's **Send as written** is offered only for supported drafts when a list of allowed Telegram users is configured. The allowed user who starts it must confirm the reviewed version separately. See [Telegram setup](telegram-setup.md).
+Telegram is an optional companion in a private group. It creates a topic for each review item and posts an alert card, the source text, review notes and receipts. Where Telegram accepts the quote, a note appears as a quote-reply; otherwise it appears as a regular reply. **Read on phone** brings the surrounding text to the group. Telegram is optional: Gmail review and sending work directly through Pinpoint and do not need Telegram. See [Telegram setup](telegram-setup.md).
 
 ## Demo video
 
@@ -49,15 +49,15 @@ https://pinpoint.qolso.com (the page includes a try-it simulator). Cloud API: ht
 
 ## App package
 
-Build `apps/glasses/pinpoint.ehpk` with `npm --prefix apps/glasses run pack`. Package ID: `com.sonozaki7.pinpoint`; version: 1.2.0; minimum SDK: 0.0.16. Release: https://github.com/sonozaki7/pinpoint/releases/tag/v1.2.0
+Build `apps/glasses/pinpoint.ehpk` with `npm --prefix apps/glasses run pack`. Package ID: `com.sonozaki7.pinpoint`; version: 1.2.1; minimum SDK: 0.0.16. Release: https://github.com/sonozaki7/pinpoint/releases/tag/v1.2.1
 
 <!-- LEAD:PACKAGE -->
 
 ## How to test (for judges)
 
-**Browser sample:** open https://pinpoint.qolso.com for a fictional point-review sample. It does not exercise the 1.2.0 reader or Live controls below.
+**Browser sample:** open https://pinpoint.qolso.com for a fictional point-review sample. It does not exercise the 1.2.1 reader or Live controls below.
 
-**Official Even Hub simulator:** from the 1.2.0 source, run `npm run demo` and, in a second terminal, `npm --prefix apps/glasses run simulator -- 'http://127.0.0.1:4173/?mock=1&sample=1'`. Requires Node.js 22.13 or newer; no account keys are needed. This offline sample simulates speech recognition and sends.
+**Official Even Hub simulator:** from the 1.2.1 source, run `npm run demo` and, in a second terminal, `npm --prefix apps/glasses run simulator -- 'http://127.0.0.1:4173/?mock=1&sample=1'`. Requires Node.js 22.13 or newer; no account keys are needed. This offline sample simulates speech recognition and sends.
 
 1. Open **Import retry plan**. Let the outline turn into still pages, or swipe to a heading and tap to jump there.
 2. Tap, swipe to a sentence and tap again to speak a correction. Check that the note appears next to the selected passage.
@@ -68,9 +68,9 @@ We've tested the glasses app in Even's official simulator, not on physical G2 gl
 
 **Physical G2 install paths (not tested):** load the package through Even Hub or use the [QR page](https://pinpoint.qolso.com/app/) from the Even app's developer section. See [device readiness](device-readiness.md) for the documented requirements.
 
-**Your own agents:** follow [desk pairing](desk-pairing.md). Start the 1.2.0 desk on the computer running T3 Code and choose which T3 projects it can use. Notion and Gmail need separate [connector setup](connectors.md).
+**Your own agents:** follow [desk pairing](desk-pairing.md). Start the 1.2.1 desk on the computer running T3 Code and choose which T3 projects it can use. Notion and Gmail need separate [connector setup](connectors.md).
 
-**Automated checks:** the combined code passed 513 server tests, 205 glasses tests, the UI checks, and 14 fixture decks (1,564 checks). These are not tests of physical glasses or proof of delivery to a connected account.
+**Automated checks:** the combined code passed 617 server tests, 242 glasses tests, the UI checks, and 14 fixture decks (1,564 checks). These are not tests of physical glasses or proof of delivery to a connected account.
 
 ## Team
 
@@ -99,7 +99,7 @@ Short form for the form field; full text in [FEATURE_REQUESTS.md](FEATURE_REQUES
 | Category / tags | AI, Productivity, Telegram, Notion, Gmail, AI agents, Voice |
 | Logo | `brand/pinpoint-avatar-512.png` (24×24 Hub icon: `apps/glasses/icon-24.png`) |
 | Cover image | `apps/site/media/og.png` (1200×630) |
-| Screenshots | Use verified 1.2.0 simulator captures. Label them as simulator images. |
+| Screenshots | Use verified 1.2.1 simulator captures. Label them as simulator images. |
 | License | MIT |
 | Contact | Discord (see checklist) |
 

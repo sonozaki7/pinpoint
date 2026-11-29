@@ -1,6 +1,6 @@
 {
   "name": "pinpoint",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "engines": {
@@ -9,14 +9,15 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
-    "test": "tsx --test test/*.test.ts",
+    "test": "node scripts/check-release-network.mjs && tsx --test test/*.test.ts",
     "test:ui": "node scripts/check-ui.mjs && node scripts/check-reader-ui.mjs && node scripts/check-workspace-ui.mjs && npm run test:desk",
     "test:desk": "node scripts/check-live-desk.mjs",
-    "pack": "npm run build:device && evenhub pack app.json dist-even --sdk-ver 0.0.16 -o pinpoint.ehpk",
+    "pack": "node scripts/check-release-network.mjs --build-inputs && npm run build:device && evenhub pack app.json dist-even --sdk-ver 0.0.16 -o pinpoint.ehpk && npm run check:package",
     "icon": "node scripts/make-icon.mjs",
     "simulator": "node node_modules/@evenrealities/evenhub-simulator/bin/index.js",
     "dev:device": "vite --mode evenhub",
-    "build:device": "tsc --noEmit && vite build --mode evenhub --outDir dist-even"
+    "build:device": "tsc --noEmit && vite build --mode evenhub --outDir dist-even",
+    "check:package": "node scripts/check-release-network.mjs --package pinpoint.ehpk"
   },
   "dependencies": {
     "@evenrealities/even_hub_sdk": "0.0.16"

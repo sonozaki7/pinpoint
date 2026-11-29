@@ -18,8 +18,8 @@ Organizers' deadline: **Nov 29 23:59 Dubai = Nov 30 04:59 JST**. Paste-ready tex
   ```
   Expect `access-control-allow-origin: *` and `x-pinpoint-device` in the allowed headers.
 - [ ] **Repo is public**, the README renders, and the release assets and screenshots contain no private data. Confirm local credential files are not tracked. Do not copy any credential contents into logs or the submission.
-- [ ] **Checks pass:** the combined 1.2.0 results are 513 server tests, 205 glasses tests, the UI checks and 14 fixture decks (1,564 checks). Run `npm run check` for the final candidate if it has changed.
-- [ ] **Package is current:** build `apps/glasses/pinpoint.ehpk` with `npm --prefix apps/glasses run pack`. Verify that the final 1.2.0 download matches the checked package before listing it on the form.
+- [ ] **Checks pass:** the combined 1.2.1 results are 617 server tests, 242 glasses tests, the UI checks and 14 fixture decks (1,564 checks). Run `npm run check` for the final candidate if it has changed.
+- [ ] **Package is current:** build `apps/glasses/pinpoint.ehpk` with `npm --prefix apps/glasses run pack`. Verify that the final 1.2.1 download matches the checked package before listing it on the form.
 
   <!-- LEAD:PACKAGE -->
 
@@ -49,7 +49,7 @@ Post in the hackathon Discord, in the channel for rules or eligibility questions
 | Site | https://pinpoint.qolso.com |
 | Repo | https://github.com/sonozaki7/pinpoint |
 | Video | https://pinpoint.qolso.com/media/pinpoint-demo.mp4 |
-| 1.2.0 release | https://github.com/sonozaki7/pinpoint/releases/tag/v1.2.0 |
+| 1.2.1 release | https://github.com/sonozaki7/pinpoint/releases/tag/v1.2.1 |
 | Glasses app QR | https://pinpoint.qolso.com/app/ |
 | Cloud API (health) | https://pinpoint-api.qolso.com/api/health |
 
@@ -58,12 +58,12 @@ Post in the hackathon Discord, in the channel for rules or eligibility questions
 Even documents beta installation as an option for testing without keeping a QR session open. The documented QR session ends when the phone locks ([device-readiness.md](device-readiness.md) §2). This is a separate optional owner step, not a condition of simulator testing. Menu names below come from Even's docs ([Testing Modes](https://hub.evenrealities.com/docs/test/), [App Submission](https://hub.evenrealities.com/docs/ship/app-submission)); confirm the current labels while you click.
 
 1. Sign in at https://hub.evenrealities.com/login with the **same email** as your Even Realities phone app. Force-quit and reopen the phone app so the developer section appears.
-2. Rebuild the package: `npm --prefix apps/glasses run pack`. Check `apps/glasses/app.json` first: `package_id` `com.sonozaki7.pinpoint`, `version` 1.2.0 (a new upload needs a higher version), name `Pinpoint` (20 characters or fewer, no "Even").
+2. Rebuild the package: `npm --prefix apps/glasses run pack`. Check `apps/glasses/app.json` first: `package_id` `com.sonozaki7.pinpoint`, `version` 1.2.1 (a new upload needs a higher version), name `Pinpoint` (20 characters or fewer, no "Even").
 3. In the portal, create the app (or use `evenhub create` from `apps/glasses`) with:
    - Name `Pinpoint`; tagline (50 characters or fewer): `Read and steer your agents on Even G2`
    - Description (up to 2,000 characters): paste the short description from SUBMISSION.md.
    - Icon: `apps/glasses/icon-24.png` (exactly 24×24, one color).
-   - Screenshots: current 1.2.0 simulator captures at 576×288.
+   - Screenshots: current 1.2.1 simulator captures at 576×288.
    - Privacy policy: link the privacy page and name the backend domain `pinpoint-api.qolso.com`.
 4. Upload `apps/glasses/pinpoint.ehpk`. Mark the build **Beta** (the build must be tagged Beta *and* a tester must be Active, or the phone says "test version expired").
 5. Add testers by their Even account email. Each tester accepts the invitation email within 7 days; their status must read **Active**.

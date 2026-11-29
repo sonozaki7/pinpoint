@@ -84,7 +84,7 @@ Icons are an enhancement with a floor of words:
 
 ## Run the browser preview
 
-Requires Node.js 22.13 or newer.
+Requires Node.js 22.13 or newer for development. Building and checking a release package requires Node.js 22.15 or newer.
 
 ```sh
 npm ci
@@ -136,13 +136,16 @@ The voice note is real audio: the script makes the phrase with macOS `say`, play
 
 ## Permissions and packaging
 
+The release check reads the complete finished package, verifies its integrity and built assets, and checks its actual manifest. It rejects extra network addresses and non-cloud release server overrides. Bad addresses are named without logging URL credentials.
+
 `app.json` requests:
 
-- **network** — whitelists Pinpoint Cloud first (`https://pinpoint-api.qolso.com`), plus `http://127.0.0.1:8787` and `:8788` for simulator development. For a LAN device preview, add the Mac's LAN origin and set `VITE_PINPOINT_SERVER` to it.
+- **network** — allows only Pinpoint Cloud (`https://pinpoint-api.qolso.com`) in a release. Keep local development addresses out of the release manifest; the browser/simulator can load a local development page directly.
 - **g2-microphone** — records the short voice note about the focused point; the audio is transcribed, then discarded.
 
 ```sh
-npm run pack   # writes pinpoint.ehpk (SDK 0.0.16)
+npm run pack          # builds and verifies pinpoint.ehpk (SDK 0.0.16)
+npm run check:package # checks the finished package against the source and build
 npm run icon   # writes icon-24.png (24x24, 1-bit) and the 4x brand preview
 ```
 

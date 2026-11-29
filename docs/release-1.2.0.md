@@ -21,7 +21,7 @@ Pinpoint makes it possible to work with your T3 Code agents away from the keyboa
 
 **Other safeguards in 1.2.0:**
 
-- **Gmail:** Send is available only with one visible recipient and a supported plain-text draft. Pinpoint checks that it is the version you reviewed and that it includes only your reviewed edits. Open all other drafts in Gmail. Telegram's Gmail send is restricted to allowed users and needs a separate confirmation. If a send is unconfirmed, check Gmail; Pinpoint does not make a second attempt.
+- **Gmail:** Send is available only with one visible recipient and a supported plain-text draft. Pinpoint checks that it is the version you reviewed and that it includes only your reviewed edits. Open all other drafts in Gmail. Gmail review and sending do not require Telegram. The separate, optional Telegram confirmation feature is off unless specific allowed users are configured. If a send is unconfirmed, check Gmail; Pinpoint does not make a second attempt.
 - **Approval:** The desk checks the exact answer before approving and allows only one approval for that version. Approval is unavailable for a running agent, masked text, or a pending command, permission or question. If approval or a plan-mode change is uncertain, check the thread in T3.
 - **Notes:** The desk checks that every quotation still matches what you reviewed. It holds the whole review if it can't verify a note, rather than sending the rest without it. The note stays available to read.
 

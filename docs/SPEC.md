@@ -1,6 +1,6 @@
-# Pinpoint 1.2.0 — product spec
+# Pinpoint 1.2.1 — product spec
 
-Even G2 glasses provide the display and microphone; the R1 ring provides the gestures. Pinpoint lets a person read and respond to work from T3 Code without going back to the keyboard. Notion and Gmail share the reading and selection controls. This describes 1.2.0; the first prototype's spec is in git history.
+Even G2 glasses provide the display and microphone; the R1 ring provides the gestures. Pinpoint lets a person read and respond to work from T3 Code without going back to the keyboard. Notion and Gmail share the reading and selection controls. This describes 1.2.1; the first prototype's spec is in git history.
 
 ## 1. What opens in the inbox
 
@@ -36,4 +36,4 @@ The app and server share [one data contract](../shared/contract.ts). See [T3 API
 
 ## 5. Evidence and limits
 
-The combined code passed 513 server tests, 205 glasses tests, the UI checks and 14 fixture decks (1,564 checks). The glasses app was tested in Even's official simulator. Physical G2 and R1 are untested, including legibility, the microphone, Bluetooth timing and ring input. A sample result or simulator interaction does not establish delivery in a connected account. See [release notes](release-1.2.0.md) and the [submission checklist](SUBMIT-CHECKLIST.md).
+The combined code passed 617 server tests, 242 glasses tests, the UI checks and 14 fixture decks (1,564 checks). The glasses app was tested in Even's official simulator. Physical G2 and R1 are untested, including legibility, the microphone, Bluetooth timing and ring input. A sample result or simulator interaction does not establish delivery in a connected account. See [release notes](release-1.2.1.md) and the [submission checklist](SUBMIT-CHECKLIST.md).
