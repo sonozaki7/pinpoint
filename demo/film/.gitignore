@@ -6,3 +6,10 @@ public/audio/pinpoint-voice-kokoro.mp3
 public/audio/simple-voice.wav
 public/audio/pinpoint-bed-v2.mp3
 public/audio/teaser-voice-kokoro.mp3
+public/audio/story-master.wav
+public/audio/reading-master.wav
+
+# Live film: raw/approved takes, generated audio and local edit manifest.
+public/live-take/
+public/live-audio/
+live-take.json
